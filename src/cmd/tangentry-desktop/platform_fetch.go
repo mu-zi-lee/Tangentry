@@ -615,7 +615,7 @@ func (b *platformPageBridge) Fetch(ctx context.Context, platform, path string, r
 	if err != nil {
 		return app.PlatformPageResponse{}, err
 	}
-	rawResult, err := evalPageWithRetry(ctx, session.window.Page(), code)
+	rawResult, err := evalWithRetry(ctx, session.window.EvalContext, code)
 	if err != nil {
 		return app.PlatformPageResponse{}, err
 	}

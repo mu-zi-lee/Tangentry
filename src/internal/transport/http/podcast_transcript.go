@@ -2,6 +2,7 @@ package httptransport
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ func (h *podcastHandler) podcastTranscript(w http.ResponseWriter, r *http.Reques
 		fail(w, err)
 		return
 	}
+	refresh := r.URL.Path == "/api/subtitles/podcast" && r.URL.Query().Get("refresh") == "1"
 	doc := subtitles.Document{VideoID: id, Part: 1, Status: "none", Tracks: []subtitles.Track{}}
 	for _, v := range values {
 		doc.Tracks = append(doc.Tracks, v.Track)
@@ -38,17 +40,17 @@ func (h *podcastHandler) podcastTranscript(w http.ResponseWriter, r *http.Reques
 	}
 	episodeID := ""
 	publicItem := content.Item{}
-	if len(values) == 0 && h.podcast.PublicCaptions != nil {
+	if (len(values) == 0 || refresh) && h.podcast.PublicCaptions != nil {
 		publicItem = h.publicPodcastItem(r.Context(), id)
 	}
-	if len(values) == 0 && h.podcast.Captions != nil {
+	if (len(values) == 0 || refresh) && h.podcast.Captions != nil {
 		if h.podcast.EpisodeID != nil {
 			episodeID = h.podcast.EpisodeID(r.Context(), id)
 		} else if strings.HasPrefix(id, "xiaoyuzhou:") {
 			episodeID = strings.TrimPrefix(id, "xiaoyuzhou:")
 		}
 	}
-	usePublic := len(values) == 0 && h.podcast.PublicCaptions != nil && len(publicItem.Transcripts) > 0
+	usePublic := (len(values) == 0 || refresh) && h.podcast.PublicCaptions != nil && len(publicItem.Transcripts) > 0
 	if episodeID != "" || usePublic {
 		select {
 		case h.browsing <- struct{}{}:
@@ -65,6 +67,10 @@ func (h *podcastHandler) podcastTranscript(w http.ResponseWriter, r *http.Reques
 			doc, err = h.podcast.Captions(ctx, episodeID)
 		}
 		if err != nil {
+			if !usePublic && errors.Is(err, subtitles.ErrLogin) {
+				write(w, http.StatusUnauthorized, apiError{"subtitles_login_required", "读取小宇宙平台文稿需要登录。请在账号设置使用小宇宙 App 扫码或重新导入访问令牌；已保存文稿仍可使用。"})
+				return
+			}
 			fail(w, err)
 			return
 		}
@@ -79,14 +85,16 @@ func (h *podcastHandler) podcastTranscript(w http.ResponseWriter, r *http.Reques
 					}
 				}
 			}
-			cached, readErr := h.podcast.SavedSubtitles.List(ctx, id)
-			if readErr != nil {
-				fail(w, readErr)
-				return
-			}
-			doc.Tracks = []subtitles.Track{}
-			for _, value := range cached {
-				doc.Tracks = append(doc.Tracks, value.Track)
+			if !refresh {
+				cached, readErr := h.podcast.SavedSubtitles.List(ctx, id)
+				if readErr != nil {
+					fail(w, readErr)
+					return
+				}
+				doc.Tracks = []subtitles.Track{}
+				for _, value := range cached {
+					doc.Tracks = append(doc.Tracks, value.Track)
+				}
 			}
 		}
 	}

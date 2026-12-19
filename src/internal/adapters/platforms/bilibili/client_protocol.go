@@ -37,7 +37,7 @@ func (c *Client) getFrom(ctx context.Context, origin, referer, endpoint string, 
 	}
 	if body.Code != 0 && !(allowAnonymousNav && body.Code == -101) {
 		switch body.Code {
-		case -352, -412, -799, -509:
+		case -401, -352, -412, -799, -509:
 			return c.restrictedAPI(body.Code)
 		case -101:
 			return &discovery.PlatformError{Message: "此内容需要 B站登录态，或现有登录态已过期。"}
@@ -59,14 +59,14 @@ func (c *Client) getFrom(ctx context.Context, origin, referer, endpoint string, 
 // fetchEnvelope retains the platform code/message for callers that need to
 // explain a per-part failure. It deliberately never exposes request headers.
 func (c *Client) fetchEnvelope(ctx context.Context, origin, referer, endpoint string, params url.Values) (envelope, error) {
+	if err := c.activeRestriction(); err != nil {
+		return envelope{}, err
+	}
 	if c.refresher != nil {
 		_ = c.refresher.Ensure(ctx)
-	}
-	c.mu.Lock()
-	blocked := time.Now().Before(c.restrictedUntil)
-	c.mu.Unlock()
-	if blocked {
-		return envelope{}, &discovery.PlatformError{Message: "B站暂时限制了请求。请稍后再试，或直接打开原站浏览。", Restricted: true}
+		if err := c.activeRestriction(); err != nil {
+			return envelope{}, err
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+endpoint+"?"+params.Encode(), nil)
 	if err != nil {
@@ -115,6 +115,15 @@ func (c *Client) restricted() error {
 	return c.restrictedFor("", "")
 }
 
+func (c *Client) activeRestriction() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().Before(c.restrictedUntil) {
+		return &discovery.PlatformError{Message: "B站暂时限制了请求。请稍后再试，或直接打开原站浏览。", Code: c.restrictedCode, Restricted: true}
+	}
+	return nil
+}
+
 func (c *Client) restrictedAPI(code int) error {
 	return c.restrictedFor(strconv.Itoa(code), "接口状态 "+strconv.Itoa(code))
 }
@@ -130,6 +139,7 @@ func (c *Client) restrictedHTTP(status int, contentType string) error {
 func (c *Client) restrictedFor(code, cause string) error {
 	c.mu.Lock()
 	c.restrictedUntil = time.Now().Add(time.Minute)
+	c.restrictedCode = code
 	c.mu.Unlock()
 	message := "B站暂时限制了请求。请等待一分钟后重试；登录态或网络环境也可能影响访问。"
 	if cause != "" {

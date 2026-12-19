@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../../shared/api/client'
 import type { SavedSubtitle, SubtitleDocument, SubtitleTrack } from '../../shared/api/types'
-import { cachedSubtitles, cacheSubtitles, clearSubtitleCache } from './platformCache'
+import { cacheSubtitles, clearSubtitleCache } from './platformCache'
+import { preferSavedSubtitles } from './subtitleOrigin'
+import { mergeSubtitleRead } from './mergeSubtitleRead'
 
 export function subtitlePriority(track: { language: string; automatic?: boolean; source?: string }) {
   const rawLanguage = track.language.toLowerCase().replaceAll('_', '-')
   const language = rawLanguage.replace(/^ai-/, '').replace(/-orig$/, '')
   const simplifiedChinese = ['zh-hans', 'zh-cn', 'zh-sg'].some(code => language === code || language.startsWith(`${code}-`))
-  if (simplifiedChinese && track.source !== 'ai' && !track.automatic) return 0
-  if (simplifiedChinese && (track.source === 'ai' || track.automatic)) return 1
-  if (/^ai-(?:zh|cmn|zho|chi)$/.test(rawLanguage) && (track.source === 'ai' || track.automatic)) return 1
-  return 2
+  const genericChinese = ['zh', 'cmn', 'zho', 'chi'].includes(language)
+  const traditionalChinese = ['zh-hant', 'zh-tw', 'zh-hk', 'zh-mo'].some(code => language === code || language.startsWith(`${code}-`))
+  const automatic = track.source === 'ai' || track.automatic || rawLanguage.startsWith('ai-')
+  if (simplifiedChinese && !automatic) return 0
+  if (genericChinese && !automatic && !rawLanguage.startsWith('ai-')) return 1
+  if (automatic && (simplifiedChinese || genericChinese)) return 2
+  if (traditionalChinese) return 3
+  if (language === 'en' || language.startsWith('en-')) return automatic ? 5 : 4
+  return 6
 }
 
 export function useSubtitles(videoId: string, source: 'bilibili' | 'youtube' | 'podcast' | 'local' = 'bilibili') {
@@ -31,7 +38,7 @@ export function useSubtitles(videoId: string, source: 'bilibili' | 'youtube' | '
   const mutation = useRef<AbortController | null>(null)
   const contentId = source === 'podcast' || source === 'local' ? videoId : `${source}:${videoId}`
 
-  const read = useCallback(async (language?: string, reuse = false, keepSaved = false) => {
+  const read = useCallback(async (language?: string, reuse = false, keepSaved = false, fallbackSaved: SavedSubtitle[] = []) => {
     controller.current?.abort()
     const current = new AbortController()
     controller.current = current
@@ -41,38 +48,34 @@ export function useSubtitles(videoId: string, source: 'bilibili' | 'youtube' | '
     else setLanguageRead(null)
     try {
       const query = source === 'youtube' ? 'https://www.youtube.com/watch?v=' + videoId : videoId
-      const endpoint = source === 'local' ? `/subtitles/local-media?contentId=${encodeURIComponent(contentId)}` : source === 'podcast' ? `/subtitles/podcast?contentId=${encodeURIComponent(contentId)}` : `/subtitles/${source}?q=${encodeURIComponent(query)}` + (language ? '&language=' + encodeURIComponent(language) : '')
+      const endpoint = source === 'local' ? `/subtitles/local-media?contentId=${encodeURIComponent(contentId)}` : source === 'podcast' ? `/subtitles/podcast?contentId=${encodeURIComponent(contentId)}` + (!reuse ? '&refresh=1' : '') : `/subtitles/${source}?q=${encodeURIComponent(query)}` + (language ? '&language=' + encodeURIComponent(language) : '')
       if (!reuse) clearSubtitleCache(videoId)
-      const cached = reuse ? cachedSubtitles(endpoint, videoId) : undefined
-      // Persistent browser entries intentionally contain metadata only. They
-      // can answer a confirmed empty result, but never replace a body read.
-      const cachedEmpty = cached?.status === 'none' && !cached.languages?.length && !cached.tracks.length && !cached.parts?.some(part => part.languages.length || part.tracks.length)
-      const data = cachedEmpty ? cached : await request<SubtitleDocument>(endpoint, { signal: current.signal })
+      // Absence can change after publication or login. Metadata, including a
+      // previous "none", must never stand in for a fresh platform body read.
+      const data = await request<SubtitleDocument>(endpoint, { signal: current.signal })
       if (!current.signal.aborted) {
-        if (!cached) cacheSubtitles(endpoint, data)
-        setPlatform(previous => language && previous?.videoId === data.videoId ? {
-          ...previous,
-          ...data,
-          languages: data.languages?.length ? data.languages : previous.languages,
-          tracks: data.tracks.length ? [...previous.tracks.filter(track => track.language !== language), ...data.tracks] : previous.tracks,
-          parts: previous.parts?.map((part, index) => index === 0 ? {
-            ...part,
-            languages: data.languages?.length ? data.languages : part.languages,
-            tracks: data.tracks.length ? [...part.tracks.filter(track => track.language !== language), ...data.tracks] : part.tracks,
-          } : part),
-        } : data)
-        setOrigin(keepSaved ? 'saved' : 'platform'); setNotice('')
+        cacheSubtitles(endpoint, data)
+        setPlatform(previous => mergeSubtitleRead(previous, data, language))
+        setOrigin(keepSaved || preferSavedSubtitles(fallbackSaved, data) ? 'saved' : 'platform'); setNotice('')
         if (language) {
           const loaded = data.tracks.some(track => track.language === language)
           setLanguageRead({ language, status: loaded ? 'loaded' : 'error', ...(loaded ? {} : { error: data.errorMessage || '这条字幕正文暂时无法读取。' }) })
         }
-        if (!cached && data.tracks.length > 0) {
-          const local = await request<{ tracks: SavedSubtitle[] }>(`/saved-subtitles?contentId=${encodeURIComponent(contentId)}`, { signal: current.signal })
-          if (!current.signal.aborted) { setSaved(local.tracks); setLocalKnown(true) }
+        if (data.tracks.length > 0) {
+          try {
+            const local = await request<{ tracks: SavedSubtitle[] }>(`/saved-subtitles?contentId=${encodeURIComponent(contentId)}`, { signal: current.signal })
+            if (!current.signal.aborted) { setSaved(local.tracks); setLocalKnown(true); setLocalError('') }
+          } catch (cause) {
+            if (!current.signal.aborted) {
+              setLocalKnown(false)
+              setLocalError(cause instanceof Error ? cause.message : '本机字幕暂时无法读取。')
+            }
+          }
         }
       }
     } catch (cause) {
       if (!current.signal.aborted) {
+        if (fallbackSaved.length) setOrigin('saved')
         const message = cause instanceof Error ? cause.message : '暂时无法获取字幕，请重试。'
         setError(message)
         if (language) setLanguageRead({ language, status: 'error', error: message })
@@ -109,7 +112,8 @@ export function useSubtitles(videoId: string, source: 'bilibili' | 'youtube' | '
     let active = true
     void readSaved().then(values => {
       if (!active || values === undefined) return
-      void read(undefined, true, Boolean(values?.length))
+      if (values?.length) setOrigin('saved')
+      void read(undefined, true, false, values ?? [])
     })
     return () => { active = false; controller.current?.abort(); localReader.current?.abort(); mutation.current?.abort() }
   }, [read, readSaved])

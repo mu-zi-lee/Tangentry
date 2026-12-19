@@ -27,6 +27,7 @@ type youtubeCaption struct {
 	Name           string `json:"name"`
 	Translated     bool   `json:"translated,omitempty"`
 	SourceLanguage string `json:"sourceLanguage,omitempty"`
+	Impersonate    bool   `json:"impersonate,omitempty"`
 }
 type youtubeCaptionMetadata struct {
 	ID        string                      `json:"id"`
@@ -39,10 +40,20 @@ type youtubeCaptionChoice struct {
 	downloadKey string
 }
 
+// Metadata and attempted download keys live only for this read, never across
+// videos, credentials or requests. Signed caption URLs must not be cached.
+type youtubeCaptionRead struct {
+	metadata         []byte
+	metadataWarning  error
+	attempted        map[string]bool
+	fallbackAttempts int
+}
+
 type youtubeCaptionStage int
 
 const (
 	youtubeManualCaptions youtubeCaptionStage = iota
+	youtubeOriginalCaptions
 	youtubeAnyCaptions
 )
 
@@ -62,13 +73,43 @@ func (t *Toolkit) ReadYouTubeSubtitles(ctx context.Context, id, language string)
 		cookie = t.credentials.Header("youtube", "https://www.youtube.com/youtubei/v1/player")
 	}
 	var priorErrors []error
+	read := &youtubeCaptionRead{attempted: map[string]bool{}}
 	confirmedNoCaptions := false
+	var playerTracks, deferredTranslations []youtube.CaptionTrack
+	playerRemaining := 6 * time.Second
+	playerAttempts := 0
+	readPlayer := func(stageCtx context.Context, tracks []youtube.CaptionTrack) (subtitles.Document, bool, error) {
+		for _, track := range tracks {
+			if playerAttempts >= 3 || stageCtx.Err() != nil {
+				break
+			}
+			playerAttempts++
+			captionCookie := cookie
+			if t.credentials != nil {
+				captionCookie = t.credentials.Header("youtube", track.URL)
+			}
+			doc, err := t.readInnerTubeCaption(stageCtx, id, track, captionCookie, playerTracks)
+			if err == nil {
+				return doc, true, nil
+			}
+			priorErrors = append(priorErrors, err)
+			if errors.Is(err, subtitles.ErrRestricted) || errors.Is(err, subtitles.ErrLogin) {
+				return subtitles.Document{}, false, err
+			}
+		}
+		return subtitles.Document{}, false, nil
+	}
 	if t.ytdlpReady() {
-		doc, found, err := t.readYTDLPWithCredentials(ctx, id, canonical, language, youtubeManualCaptions)
+		stageCtx, stageCancel := context.WithTimeout(ctx, 12*time.Second)
+		doc, found, err := t.readYTDLPWithCredentials(stageCtx, id, canonical, language, youtubeManualCaptions, read)
+		stageCancel()
 		if err == nil && found {
-			return doc, nil
+			return youtubeCaptionDocumentLanguage(doc, language), nil
 		}
 		if err != nil {
+			if errors.Is(err, subtitles.ErrRestricted) || errors.Is(err, subtitles.ErrLogin) {
+				return subtitles.Document{}, err
+			}
 			priorErrors = append(priorErrors, err)
 		}
 		if ctx.Err() != nil {
@@ -76,36 +117,73 @@ func (t *Toolkit) ReadYouTubeSubtitles(ctx context.Context, id, language string)
 		}
 	}
 	if t.youtubePlayer != nil {
-		player := t.youtubePlayer(ctx, id, cookie)
+		started := time.Now()
+		stageCtx, stageCancel := context.WithTimeout(ctx, playerRemaining)
+		player := t.youtubePlayer(stageCtx, id, cookie)
+		var doc subtitles.Document
+		var found bool
+		var err error
 		if player.Error != "" {
 			priorErrors = append(priorErrors, playerError(player.Error))
 		} else {
+			playerTracks = player.Tracks
 			confirmedNoCaptions = len(player.Tracks) == 0
+			var originals []youtube.CaptionTrack
 			for _, track := range choosePlayerCaptions(player.Tracks, language) {
-				captionCookie := cookie
-				if t.credentials != nil {
-					captionCookie = t.credentials.Header("youtube", track.URL)
+				if language == "" && track.Translated {
+					deferredTranslations = append(deferredTranslations, track)
+				} else {
+					originals = append(originals, track)
 				}
-				doc, err := t.readInnerTubeCaption(ctx, id, track, captionCookie, player.Tracks)
-				if err == nil {
-					return doc, nil
-				}
-				priorErrors = append(priorErrors, err)
 			}
+			doc, found, err = readPlayer(stageCtx, originals)
+		}
+		stageCancel()
+		playerRemaining -= time.Since(started)
+		if found {
+			return youtubeCaptionDocumentLanguage(doc, language), nil
+		}
+		if err != nil {
+			return subtitles.Document{}, err
 		}
 		if ctx.Err() != nil {
 			return subtitles.Document{}, ctx.Err()
 		}
 	}
-	if t.ytdlpReady() {
-		doc, found, err := t.readYTDLPWithCredentials(ctx, id, canonical, language, youtubeAnyCaptions)
-		if err == nil && found {
-			return doc, nil
+	stages := []youtubeCaptionStage{youtubeAnyCaptions}
+	if len(deferredTranslations) > 0 {
+		// Finish original captions across both readers before requesting a
+		// translation. The deferred Player read shares its initial 6s budget.
+		stages = []youtubeCaptionStage{youtubeOriginalCaptions, youtubeAnyCaptions}
+	}
+	for _, stage := range stages {
+		if t.ytdlpReady() {
+			doc, found, err := t.readYTDLPWithCredentials(ctx, id, canonical, language, stage, read)
+			if err == nil && found {
+				return youtubeCaptionDocumentLanguage(doc, language), nil
+			}
+			if err != nil {
+				if errors.Is(err, subtitles.ErrRestricted) || errors.Is(err, subtitles.ErrLogin) {
+					return subtitles.Document{}, err
+				}
+				priorErrors = append(priorErrors, err)
+			} else if stage == youtubeAnyCaptions {
+				confirmedNoCaptions = true
+			}
 		}
-		if err != nil {
-			priorErrors = append(priorErrors, err)
-		} else {
-			confirmedNoCaptions = true
+		if ctx.Err() != nil {
+			return subtitles.Document{}, ctx.Err()
+		}
+		if stage == youtubeOriginalCaptions && playerRemaining > 0 && playerAttempts < 3 {
+			stageCtx, stageCancel := context.WithTimeout(ctx, playerRemaining)
+			doc, found, err := readPlayer(stageCtx, deferredTranslations)
+			stageCancel()
+			if found {
+				return youtubeCaptionDocumentLanguage(doc, language), nil
+			}
+			if err != nil {
+				return subtitles.Document{}, err
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -130,23 +208,51 @@ func (t *Toolkit) ReadSubtitlesLanguage(ctx context.Context, id, language string
 	return t.ReadYouTubeSubtitles(ctx, id, language)
 }
 
-func (t *Toolkit) readYTDLPWithCredentials(ctx context.Context, id, canonical, language string, stage youtubeCaptionStage) (subtitles.Document, bool, error) {
+func (t *Toolkit) readYTDLPWithCredentials(ctx context.Context, id, canonical, language string, stage youtubeCaptionStage, read *youtubeCaptionRead) (subtitles.Document, bool, error) {
+	if stage != youtubeManualCaptions && read.fallbackAttempts >= 3 {
+		return subtitles.Document{}, false, subtitles.ErrUnavailable
+	}
 	cookieArgs, clean, err := t.cookieArguments(canonical)
 	if err != nil {
 		return subtitles.Document{}, false, subtitles.ErrUnavailable
 	}
 	defer clean()
-	return t.readYTDLPYouTubeCaptions(ctx, id, canonical, language, stage, cookieArgs)
+	var lastErr error
+	for attempt := 0; attempt < 3 && (stage == youtubeManualCaptions || read.fallbackAttempts < 3); attempt++ {
+		previousAttempts := len(read.attempted)
+		doc, found, err := t.readYTDLPYouTubeCaptions(ctx, id, canonical, language, stage, cookieArgs, read)
+		if stage != youtubeManualCaptions && len(read.attempted) > previousAttempts {
+			read.fallbackAttempts++
+		}
+		if found || err == nil {
+			if !found && lastErr != nil {
+				return doc, false, lastErr
+			}
+			return doc, found, err
+		}
+		if ctx.Err() != nil || errors.Is(err, subtitles.ErrRestricted) || errors.Is(err, subtitles.ErrLogin) || len(read.metadata) == 0 {
+			return doc, false, err
+		}
+		lastErr = err
+	}
+	return subtitles.Document{}, false, lastErr
 }
 
-func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, language string, stage youtubeCaptionStage, cookieArgs []string) (subtitles.Document, bool, error) {
+func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, language string, stage youtubeCaptionStage, cookieArgs []string, read *youtubeCaptionRead) (subtitles.Document, bool, error) {
 	if ctx.Err() != nil {
 		return subtitles.Document{}, false, ctx.Err()
 	}
-	base := []string{"--ignore-config", "--no-playlist", "--no-cache-dir", "--skip-download", "--dump-single-json", "--socket-timeout", "10", "--retries", "0"}
-	run := func(extra []string) ([]byte, error) {
+	base := []string{"--ignore-config", "--no-playlist", "--no-cache-dir", "--skip-download", "--dump-single-json", "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0"}
+	if t.youtubeUserAgent != nil {
+		if agent := t.youtubeUserAgent(); agent != "" {
+			base = append(base, "--user-agent", agent)
+		}
+	}
+	run := func(extra []string, extract bool) ([]byte, error) {
 		args := append(append(append([]string{}, base...), cookieArgs...), extra...)
-		args = append(args, "--", canonical)
+		if extract {
+			args = append(args, "--", canonical)
+		}
 		cmd, err := t.ytdlpCommand(ctx, args...)
 		if err != nil {
 			return nil, subtitles.ErrTools
@@ -166,54 +272,95 @@ func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, l
 		if len(warnings) >= 16384 {
 			return nil, subtitles.ErrUnavailable
 		}
+		var warningErrors []error
 		for _, line := range strings.Split(warnings, "\n") {
 			lower := strings.ToLower(line)
-			if strings.Contains(line, "WARNING:") && (strings.Contains(lower, "subtitle") || strings.Contains(lower, "caption")) {
-				return nil, youtubeCaptionFailure(line)
+			if !strings.Contains(line, "WARNING:") {
+				continue
+			}
+			failure := youtubeCaptionFailure(line)
+			if strings.Contains(lower, "subtitle") || strings.Contains(lower, "caption") || errors.Is(failure, subtitles.ErrLogin) || errors.Is(failure, subtitles.ErrRestricted) {
+				// A client can lack subtitles while another client returns a usable
+				// track. Keep the warning for an empty result, not as a veto on it.
+				warningErrors = append(warningErrors, failure)
 			}
 		}
-		return stdout.Bytes(), nil
+		return stdout.Bytes(), strongestYouTubeCaptionError(warningErrors)
 	}
-	raw, err := run([]string{"--simulate"})
+	raw := read.metadata
+	if len(raw) == 0 {
+		var err error
+		raw, err = run([]string{"--simulate"}, true)
+		if err != nil && len(raw) == 0 {
+			return subtitles.Document{}, false, err
+		}
+		read.metadataWarning = err
+	}
+	choices, err := youtubeCaptionCandidates(raw, id)
 	if err != nil {
 		return subtitles.Document{}, false, err
 	}
-	choices, err := youtubeCaptionChoices(raw, id)
-	if err != nil {
-		return subtitles.Document{}, false, err
-	}
+	read.metadata = raw
 	chosenIndex := -1
 	for i := range choices {
 		candidate := choices[i].language
-		if language != "" && candidate.Language != language || stage == youtubeManualCaptions && candidate.Automatic {
+		if !youtubeRequestedLanguageMatches(candidate.Language, language) || stage == youtubeManualCaptions && (candidate.Automatic || language == "" && candidate.Translated) || stage == youtubeOriginalCaptions && candidate.Translated || read.attempted[choices[i].attemptKey()] {
 			continue
 		}
-		if chosenIndex == -1 || stage == youtubeAnyCaptions && choices[chosenIndex].language.Automatic && !candidate.Automatic ||
-			candidate.Automatic == choices[chosenIndex].language.Automatic && youtubeLanguageScore(candidate) < youtubeLanguageScore(choices[chosenIndex].language) {
+		if chosenIndex == -1 || preferYouTubeCaption(candidate, choices[chosenIndex].language) {
 			chosenIndex = i
 		}
 	}
 	if chosenIndex == -1 {
-		return subtitles.Document{VideoID: id, Part: 1, Status: "none", Tracks: []subtitles.Track{}, Languages: captionChoiceLanguages(choices)}, false, nil
+		doc := subtitles.Document{VideoID: id, Part: 1, Status: "none", Tracks: []subtitles.Track{}, Languages: captionChoiceLanguages(choices)}
+		if stage == youtubeOriginalCaptions {
+			// This is an intermediate stage, not proof that all captions are
+			// absent. Preserve metadata warnings for the final unrestricted stage.
+			return doc, false, nil
+		}
+		if stage == youtubeManualCaptions {
+			for _, candidate := range choices {
+				if candidate.language.Automatic && youtubeRequestedLanguageMatches(candidate.language.Language, language) && !read.attempted[candidate.attemptKey()] {
+					return doc, false, nil
+				}
+			}
+		}
+		return doc, false, read.metadataWarning
 	}
 	choice := choices[chosenIndex]
 	chosen := choice.language
 	downloadLanguage := choice.downloadKey
+	read.attempted[choice.attemptKey()] = true
 	directory, err := os.MkdirTemp("", "tangentry-youtube-captions-*")
 	if err != nil {
 		return subtitles.Document{}, false, subtitles.ErrUnavailable
 	}
 	defer os.RemoveAll(directory)
+	downloadInfo, err := youtubeCaptionDownloadInfo(raw, id, choice)
+	if err != nil {
+		return subtitles.Document{}, false, err
+	}
+	infoPath := filepath.Join(directory, "caption.info.json")
+	if err := os.WriteFile(infoPath, downloadInfo, 0600); err != nil {
+		return subtitles.Document{}, false, subtitles.ErrUnavailable
+	}
 	// dump-single-json implies simulation by default. Explicitly allow the subtitle
 	// file write while skip-download continues to forbid media downloads.
 	writeFlag := "--write-subs"
 	if chosen.Automatic {
 		writeFlag = "--write-auto-subs"
 	}
-	raw, err = run([]string{"--no-simulate", writeFlag, "--sub-langs", "^" + regexp.QuoteMeta(downloadLanguage) + "$", "--sub-format", "json3/srt/vtt", "--paths", directory, "--output", "caption.%(ext)s"})
-	if err != nil {
+	// Reuse only the validated selected track. Loading this private, minimal
+	// info file avoids extracting the video again or selecting another source
+	// language from yt-dlp's mixed translated variants.
+	// yt-dlp suppresses the subtitle DownloadError when loading an info file
+	// without webpage_url. Convert it to a warning so access/rate failures are
+	// classifiable, then independently require a validated, nonempty body below.
+	raw, err = run([]string{"--no-simulate", "--ignore-no-formats-error", "--ignore-errors", writeFlag, "--sub-langs", "^" + regexp.QuoteMeta(downloadLanguage) + "$", "--sub-format", "json3/srt/vtt", "--paths", directory, "--output", "caption.%(ext)s", "--load-info-json", infoPath}, false)
+	if err != nil && len(raw) == 0 {
 		return subtitles.Document{}, false, err
 	}
+	downloadWarning := err
 	var received struct {
 		ID        string `json:"id"`
 		Requested map[string]struct {
@@ -228,13 +375,7 @@ func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, l
 	request := received.Requested[downloadLanguage]
 	validURL := youtubeCaptionURLMatches(request.URL, strings.TrimSuffix(downloadLanguage, "-orig"), id)
 	if chosen.Translated {
-		u, parseErr := url.Parse(request.URL)
-		if parseErr == nil {
-			query, queryErr := url.ParseQuery(u.RawQuery)
-			validURL = queryErr == nil && youtubeCaptionURLMatchesTranslated(request.URL, query.Get("lang"), chosen.Language, id)
-		} else {
-			validURL = false
-		}
+		validURL = youtubeCaptionURLMatchesTranslated(request.URL, chosen.SourceLanguage, chosen.Language, id)
 	}
 	if !validURL {
 		return subtitles.Document{}, false, subtitles.ErrFormat
@@ -243,6 +384,9 @@ func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, l
 	path := filepath.Join(directory, "caption."+downloadLanguage+"."+extension)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 || info.Size() == 0 {
+		if downloadWarning != nil {
+			return subtitles.Document{}, false, downloadWarning
+		}
 		return subtitles.Document{}, false, subtitles.ErrFormat
 	}
 	file, err := os.Open(path)
@@ -275,10 +419,44 @@ func (t *Toolkit) readYTDLPYouTubeCaptions(ctx context.Context, id, canonical, l
 		query, _ := url.ParseQuery(u.RawQuery)
 		sourceLanguage = query.Get("lang")
 	} else if sourceLanguage == "" {
-		sourceLanguage = chosen.Language
+		sourceLanguage = strings.TrimSuffix(chosen.Language, "-orig")
 	}
 	doc := subtitles.Document{VideoID: id, Part: 1, Status: "available", Languages: captionChoiceLanguages(choices), Tracks: []subtitles.Track{{Language: chosen.Language, Label: chosen.Label, Automatic: chosen.Automatic, Source: "youtube", Translated: chosen.Translated || request.Translated, SourceLanguage: sourceLanguage, Cues: cues}}}
 	return doc, true, nil
+}
+
+func youtubeCaptionDownloadInfo(raw []byte, id string, choice youtubeCaptionChoice) ([]byte, error) {
+	var metadata youtubeCaptionMetadata
+	if json.Unmarshal(raw, &metadata) != nil || metadata.ID != id {
+		return nil, subtitles.ErrFormat
+	}
+	tracks := metadata.Subtitles
+	if choice.language.Automatic {
+		tracks = metadata.Automatic
+	}
+	versions := make([]youtubeCaption, 0, 3)
+	for _, version := range tracks[choice.downloadKey] {
+		if !supportedYouTubeCaptionFormat(version.Ext) {
+			continue
+		}
+		matches := youtubeCaptionURLMatches(version.URL, strings.TrimSuffix(choice.language.Language, "-orig"), id)
+		if choice.language.Translated {
+			matches = youtubeCaptionURLMatchesTranslated(version.URL, choice.language.SourceLanguage, choice.language.Language, id)
+		}
+		if matches {
+			versions = append(versions, youtubeCaption{Ext: version.Ext, URL: version.URL, Impersonate: version.Impersonate})
+		}
+	}
+	if len(versions) == 0 {
+		return nil, subtitles.ErrFormat
+	}
+	info := map[string]any{"id": id, "title": id, "subtitles": map[string][]youtubeCaption{}, "automatic_captions": map[string][]youtubeCaption{}}
+	key := "subtitles"
+	if choice.language.Automatic {
+		key = "automatic_captions"
+	}
+	info[key] = map[string][]youtubeCaption{choice.downloadKey: versions}
+	return json.Marshal(info)
 }
 
 func (t *Toolkit) readInnerTubeCaption(ctx context.Context, id string, track youtube.CaptionTrack, cookie string, available []youtube.CaptionTrack) (subtitles.Document, error) {
@@ -419,6 +597,8 @@ func youtubeCaptionHTTPFailure(status int, body string) error {
 		return subtitles.ErrRestricted
 	case status == http.StatusUnauthorized || status == http.StatusForbidden && isYouTubeLoginSignal(text):
 		return subtitles.ErrLogin
+	case status == http.StatusForbidden:
+		return subtitles.ErrRestricted
 	default:
 		return subtitles.ErrUnavailable
 	}
@@ -461,21 +641,32 @@ func playerError(code string) error {
 func choosePlayerCaptions(tracks []youtube.CaptionTrack, language string) []youtube.CaptionTrack {
 	var selected []youtube.CaptionTrack
 	for _, track := range tracks {
-		if language != "" && track.Language != language {
+		if !youtubeRequestedLanguageMatches(track.Language, language) {
 			continue
 		}
 		selected = append(selected, track)
 	}
 	sort.SliceStable(selected, func(i, j int) bool {
-		if selected[i].Language == selected[j].Language {
-			if selected[i].Translated != selected[j].Translated {
-				return !selected[i].Translated
-			}
-			return selected[i].Kind != "asr" && selected[j].Kind == "asr"
-		}
-		return youtubeLanguageScore(subtitles.Language{Language: selected[i].Language, Automatic: selected[i].Kind == "asr"}) < youtubeLanguageScore(subtitles.Language{Language: selected[j].Language, Automatic: selected[j].Kind == "asr"})
+		a := subtitles.Language{Language: selected[i].Language, Automatic: selected[i].Kind == "asr", Translated: selected[i].Translated}
+		b := subtitles.Language{Language: selected[j].Language, Automatic: selected[j].Kind == "asr", Translated: selected[j].Translated}
+		return preferYouTubeCaption(a, b)
 	})
 	return selected
+}
+
+func youtubeRequestedLanguageMatches(actual, requested string) bool {
+	return requested == "" || strings.TrimSuffix(actual, "-orig") == strings.TrimSuffix(requested, "-orig")
+}
+
+func youtubeCaptionDocumentLanguage(doc subtitles.Document, requested string) subtitles.Document {
+	if requested != "" {
+		for index := range doc.Tracks {
+			if youtubeRequestedLanguageMatches(doc.Tracks[index].Language, requested) {
+				doc.Tracks[index].Language = requested
+			}
+		}
+	}
+	return doc
 }
 
 func choosePlayerCaption(tracks []youtube.CaptionTrack, language string, automatic bool) (youtube.CaptionTrack, bool) {
@@ -511,10 +702,13 @@ func youtubeLanguageScore(track subtitles.Language) int {
 }
 
 func strongestYouTubeCaptionError(failures []error) error {
-	for _, target := range []error{subtitles.ErrRestricted, subtitles.ErrLogin, subtitles.ErrFormat, subtitles.ErrUnavailable} {
+	for _, target := range []error{subtitles.ErrRestricted, subtitles.ErrLogin, subtitles.ErrFormat, subtitles.ErrUnavailable, subtitles.ErrTools} {
 		for _, err := range failures {
 			if err == nil {
 				continue
+			}
+			if target == subtitles.ErrUnavailable && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+				return subtitles.ErrUnavailable
 			}
 			if target == subtitles.ErrUnavailable && !errors.Is(err, subtitles.ErrUnavailable) && !errors.Is(err, subtitles.ErrTools) {
 				continue
@@ -603,7 +797,7 @@ func youtubeCaptionFailure(warning string) error {
 	switch {
 	case strings.Contains(text, "http error 429"), strings.Contains(text, "too many requests"), strings.Contains(text, "confirm you're not a bot"), strings.Contains(text, "confirm you’re not a bot"), strings.Contains(text, "confirm you are not a bot"), strings.Contains(text, "unusual traffic"), strings.Contains(text, "verify you are"), strings.Contains(text, "automated queries"):
 		return subtitles.ErrRestricted
-	case strings.Contains(text, "sign in"), strings.Contains(text, "login required"), strings.Contains(text, "cookies are no longer valid"), strings.Contains(text, "cookies have been rotated"), strings.Contains(text, "authentication required"):
+	case strings.Contains(text, "http error 401"), strings.Contains(text, "log in"), strings.Contains(text, "sign in"), strings.Contains(text, "login required"), strings.Contains(text, "cookies are no longer valid"), strings.Contains(text, "cookies have been rotated"), strings.Contains(text, "authentication required"):
 		return subtitles.ErrLogin
 	case strings.Contains(text, "http error 403"):
 		return subtitles.ErrRestricted
@@ -643,6 +837,7 @@ func youtubeLanguages(raw []byte, id string) ([]subtitles.Language, error) {
 }
 
 func captionChoiceLanguages(choices []youtubeCaptionChoice) []subtitles.Language {
+	choices = preferredYouTubeCaptionChoices(choices)
 	languages := make([]subtitles.Language, 0, len(choices))
 	for _, choice := range choices {
 		languages = append(languages, choice.language)
@@ -651,6 +846,26 @@ func captionChoiceLanguages(choices []youtubeCaptionChoice) []subtitles.Language
 }
 
 func youtubeCaptionChoices(raw []byte, id string) ([]youtubeCaptionChoice, error) {
+	choices, err := youtubeCaptionCandidates(raw, id)
+	if err != nil {
+		return nil, err
+	}
+	choices = preferredYouTubeCaptionChoices(choices)
+	if len(choices) > 200 {
+		return nil, subtitles.ErrFormat
+	}
+	return choices, nil
+}
+
+func (choice youtubeCaptionChoice) attemptKey() string {
+	source := "manual:"
+	if choice.language.Automatic {
+		source = "auto:"
+	}
+	return source + choice.downloadKey + ":" + choice.language.Language + ":" + choice.language.SourceLanguage
+}
+
+func youtubeCaptionCandidates(raw []byte, id string) ([]youtubeCaptionChoice, error) {
 	var data youtubeCaptionMetadata
 	if json.Unmarshal(raw, &data) != nil || data.ID != id || data.Subtitles == nil && data.Automatic == nil {
 		return nil, subtitles.ErrFormat
@@ -659,11 +874,17 @@ func youtubeCaptionChoices(raw []byte, id string) ([]youtubeCaptionChoice, error
 		return nil, subtitles.ErrFormat
 	}
 	choices := make([]youtubeCaptionChoice, 0)
-	seen := map[string]bool{}
 	for index, tracks := range []map[string][]youtubeCaption{data.Subtitles, data.Automatic} {
+		seen := map[string]bool{}
 		native := map[string]bool{}
 		translated := map[string]bool{}
-		for lang, versions := range tracks {
+		keys := make([]string, 0, len(tracks))
+		for lang := range tracks {
+			keys = append(keys, lang)
+		}
+		sort.Strings(keys)
+		for _, lang := range keys {
+			versions := tracks[lang]
 			if len(versions) > 2000 {
 				return nil, subtitles.ErrFormat
 			}
@@ -692,7 +913,7 @@ func youtubeCaptionChoices(raw []byte, id string) ([]youtubeCaptionChoice, error
 					native[lang] = true
 				} else {
 					metadataLanguage := strings.TrimSuffix(strings.TrimSuffix(lang, "-orig"), "-translated")
-					if len(query["tlang"]) != 1 || !youtubeCaptionLanguage(targetLanguage) || !youtubeCaptionLanguage(query.Get("lang")) || metadataLanguage != query.Get("lang") && metadataLanguage != targetLanguage || !youtubeCaptionURLMatchesTranslated(version.URL, query.Get("lang"), targetLanguage, id) {
+					if len(query["tlang"]) != 1 || !youtubeCaptionLanguage(targetLanguage) || !youtubeCaptionLanguage(query.Get("lang")) || metadataLanguage != query.Get("lang") && metadataLanguage != targetLanguage && metadataLanguage != targetLanguage+"-"+query.Get("lang") || !youtubeCaptionURLMatchesTranslated(version.URL, query.Get("lang"), targetLanguage, id) {
 						return nil, subtitles.ErrFormat
 					}
 					translated[targetLanguage] = true
@@ -700,7 +921,7 @@ func youtubeCaptionChoices(raw []byte, id string) ([]youtubeCaptionChoice, error
 				}
 			}
 		}
-		for lang := range tracks {
+		for _, lang := range keys {
 			if lang == "live_chat" {
 				continue
 			}
@@ -734,24 +955,46 @@ func youtubeCaptionChoices(raw []byte, id string) ([]youtubeCaptionChoice, error
 	}
 	unique := make(map[string]youtubeCaptionChoice, len(choices))
 	for _, choice := range choices {
+		unique[choice.attemptKey()] = choice
+	}
+	choices = choices[:0]
+	for _, choice := range unique {
+		choices = append(choices, choice)
+	}
+	if len(choices) > 8000 || len(preferredYouTubeCaptionChoices(choices)) > 200 {
+		return nil, subtitles.ErrFormat
+	}
+	sort.Slice(choices, func(i, j int) bool {
+		if a, b := youtubeCaptionChoicePriority(choices[i].language), youtubeCaptionChoicePriority(choices[j].language); a != b {
+			return a < b
+		}
+		if choices[i].language.Translated && choices[j].language.Translated {
+			a := youtubeLanguageScore(subtitles.Language{Language: choices[i].language.SourceLanguage})
+			b := youtubeLanguageScore(subtitles.Language{Language: choices[j].language.SourceLanguage})
+			if a != b {
+				return a < b
+			}
+		}
+		return choices[i].attemptKey() < choices[j].attemptKey()
+	})
+	return choices, nil
+}
+
+func preferredYouTubeCaptionChoices(choices []youtubeCaptionChoice) []youtubeCaptionChoice {
+	unique := make(map[string]youtubeCaptionChoice, len(choices))
+	for _, choice := range choices {
 		key := strings.TrimSuffix(choice.language.Language, "-orig")
 		previous, exists := unique[key]
 		if !exists || youtubeCaptionChoicePriority(previous.language) > youtubeCaptionChoicePriority(choice.language) {
 			unique[key] = choice
 		}
 	}
-	choices = choices[:0]
+	choices = make([]youtubeCaptionChoice, 0, len(unique))
 	for _, choice := range unique {
 		choices = append(choices, choice)
 	}
-	// yt-dlp can expose a translated entry for every output language and
-	// format. Deduplicate those entries before applying the public limit;
-	// otherwise a large but valid translation matrix hides the native tracks.
-	if len(choices) > 200 {
-		return nil, subtitles.ErrFormat
-	}
 	sort.Slice(choices, func(i, j int) bool { return choices[i].language.Language < choices[j].language.Language })
-	return choices, nil
+	return choices
 }
 
 func youtubeCaptionChoicePriority(choice subtitles.Language) int {
@@ -765,6 +1008,16 @@ func youtubeCaptionChoicePriority(choice subtitles.Language) int {
 		return 1
 	}
 	return 0
+}
+
+func preferYouTubeCaption(candidate, current subtitles.Language) bool {
+	if candidate.Translated != current.Translated {
+		return !candidate.Translated
+	}
+	if candidate.Automatic != current.Automatic {
+		return !candidate.Automatic
+	}
+	return youtubeLanguageScore(candidate) < youtubeLanguageScore(current)
 }
 
 func youtubeCaptionURLMatchesTranslated(raw, sourceLanguage, targetLanguage, videoID string) bool {

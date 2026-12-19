@@ -37,6 +37,8 @@ export function useAutomaticSubtitles({ contentId, enabled = true, hasFormalTrac
   const [error, setError] = useState('')
   const starting = useRef(false)
   const finalized = useRef(false)
+  const onFinalizedRef = useRef(onFinalized)
+  useEffect(() => { onFinalizedRef.current = onFinalized }, [onFinalized])
   const sessionRef = useRef<AutomaticSession | null>(null)
   const positionRef = useRef<number | null>(position)
   const durationRef = useRef(duration)
@@ -99,13 +101,13 @@ export function useAutomaticSubtitles({ contentId, enabled = true, hasFormalTrac
       // the freshly saved subtitle is loaded without requiring a page reload.
       if (value.state === 'completed' && !finalized.current) {
         finalized.current = true
-        onFinalized?.()
+        onFinalizedRef.current?.()
       }
       if (value.state === 'finalizing' && track && !finalized.current) {
         finalized.current = true
         try {
           await request(`/transcription/automatic/${encodeURIComponent(id)}/finalize`, { method: 'POST', signal })
-          onFinalized?.()
+          onFinalizedRef.current?.()
         } catch (cause) {
           finalized.current = false
           throw cause
@@ -113,7 +115,7 @@ export function useAutomaticSubtitles({ contentId, enabled = true, hasFormalTrac
       }
     }
     return value
-  }, [onFinalized])
+  }, [])
 
   useEffect(() => {
     let active = true

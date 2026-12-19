@@ -85,6 +85,7 @@ type playerSubtitle struct {
 	Type     int    `json:"type"`
 	AIType   int    `json:"ai_type"`
 	AIStatus int    `json:"ai_status"`
+	IsAI     bool   `json:"is_ai_subtitle"`
 }
 
 type subtitleView struct {
@@ -128,14 +129,32 @@ func (c *Client) readSubtitles(ctx context.Context, bvid, selectedLanguage strin
 	if len(bvid) != 12 || !strings.HasPrefix(bvid, "BV") {
 		return subtitles.Document{}, subtitles.ErrInvalid
 	}
+	if err := ctx.Err(); err != nil {
+		return subtitles.Document{}, err
+	}
+	// A page restriction (or any 429) stops both transports. Other native API
+	// restrictions must still allow a healthy logged-in page to serve captions.
+	if err := c.activeSubtitleRestriction(); err != nil {
+		code, message := platformSubtitleError(err)
+		return subtitles.Document{VideoID: bvid, Part: 1, Status: "rate_limited", ErrorCode: code, ErrorMessage: message, Tracks: []subtitles.Track{}}, nil
+	}
 	var view subtitleView
 	if err := c.get(ctx, "/x/web-interface/view", url.Values{"bvid": {bvid}}, &view, false); err != nil {
 		if ctx.Err() != nil {
 			return subtitles.Document{}, ctx.Err()
 		}
-		if pageView, pageErr := c.pageSubtitleView(ctx, bvid); pageErr == nil {
+		var pageView subtitleView
+		pageErr := err
+		code, _ := platformSubtitleError(err)
+		if code != http.StatusTooManyRequests {
+			pageView, pageErr = c.pageSubtitleView(ctx, bvid)
+		}
+		if pageErr == nil {
 			view = pageView
 		} else {
+			if isSubtitleRateLimited(pageErr) {
+				err = pageErr
+			}
 			status := "error"
 			if isSubtitleRateLimited(err) {
 				status = "rate_limited"
@@ -163,6 +182,7 @@ func (c *Client) readSubtitles(ctx context.Context, bvid, selectedLanguage strin
 	coolingDown := false
 	var restrictionCode int
 	remainingBodyBytes := maxSubtitleBodies
+	var metadataCtx context.Context
 	for i, page := range parts {
 		part := subtitles.Part{CID: page.CID, Page: page.Page, Title: safeSubtitleText(page.Title, 120), Status: "error", Languages: []subtitles.Language{}, Tracks: []subtitles.Track{}}
 		if part.Page < 1 {
@@ -181,9 +201,27 @@ func (c *Client) readSubtitles(ctx context.Context, bvid, selectedLanguage strin
 			continue
 		}
 		title := safeSubtitleText(view.Title+" "+page.Title, 240)
-		result, err := c.readSubtitlePart(ctx, bvid, view.AID, page.CID, title, i == 0, selectedLanguage, &remainingBodyBytes)
+		readCtx := ctx
+		if i > 0 {
+			if metadataCtx == nil {
+				var cancel context.CancelFunc
+				metadataCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+			}
+			readCtx = metadataCtx
+		}
+		var result subtitles.Part
+		err := readCtx.Err()
+		if err == nil {
+			result, err = c.readSubtitlePart(readCtx, bvid, view.AID, page.CID, title, i == 0, selectedLanguage, &remainingBodyBytes)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return subtitles.Document{}, ctx.Err()
+		}
 		if err != nil {
-			if ctx.Err() != nil {
+			// Optional later-part metadata must not discard an already-read first
+			// part. Explicit caller cancellation still propagates unchanged.
+			if ctx.Err() != nil && (i == 0 || len(doc.Parts[0].Tracks) == 0 || errors.Is(ctx.Err(), context.Canceled)) {
 				return subtitles.Document{}, ctx.Err()
 			}
 			part.ErrorCode, part.ErrorMessage = platformSubtitleError(err)
@@ -197,6 +235,9 @@ func (c *Client) readSubtitles(ctx context.Context, bvid, selectedLanguage strin
 		}
 		part.Languages, part.Tracks, part.Status, part.AIMismatch = result.Languages, result.Tracks, result.Status, result.AIMismatch
 		part.ErrorCode, part.ErrorMessage = result.ErrorCode, result.ErrorMessage
+		if result.Status == "rate_limited" {
+			coolingDown, restrictionCode = true, result.ErrorCode
+		}
 		doc.Parts = append(doc.Parts, part)
 	}
 	if len(doc.Parts) > 0 {
@@ -231,11 +272,17 @@ func (c *Client) readSelectedSubtitleLanguage(ctx context.Context, bvid string, 
 	} else {
 		title := safeSubtitleText(view.Title+" "+page.Title, 240)
 		result, err := c.readSubtitlePart(ctx, bvid, view.AID, page.CID, title, true, language, nil)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return subtitles.Document{}, ctx.Err()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return subtitles.Document{}, ctx.Err()
 			}
 			part.ErrorCode, part.ErrorMessage = platformSubtitleError(err)
+			if isSubtitleRateLimited(err) {
+				part.Status = "rate_limited"
+			}
 		} else {
 			part.Languages, part.Tracks, part.Status, part.AIMismatch = result.Languages, result.Tracks, result.Status, result.AIMismatch
 			part.ErrorCode, part.ErrorMessage = result.ErrorCode, result.ErrorMessage
@@ -248,8 +295,39 @@ func (c *Client) readSelectedSubtitleLanguage(ctx context.Context, bvid string, 
 }
 
 func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int64, title string, readBodies bool, selectedLanguage string, remainingBodyBytes *int) (subtitles.Part, error) {
+	// Keep body results only for this part/read. Repeated endpoints must not
+	// download the same signed URL again or spend the shared budget twice.
+	bodies := map[string]subtitleBodyResult{}
+	build := func(candidates []playerSubtitle) subtitles.Part {
+		return c.buildSubtitlePartCached(ctx, candidates, title, readBodies, selectedLanguage, remainingBodyBytes, bodies)
+	}
+	fallbackError := func(candidates []playerSubtitle, err error) subtitles.Part {
+		part := build(candidates)
+		if len(part.Tracks) == 0 {
+			part.Status = "error"
+		}
+		part.ErrorCode, part.ErrorMessage = platformSubtitleError(err)
+		if isSubtitleRateLimited(err) || part.ErrorCode == http.StatusTooManyRequests {
+			part.Status = "rate_limited"
+		}
+		return part
+	}
+	if err := ctx.Err(); err != nil {
+		return subtitles.Part{}, err
+	}
 	params := url.Values{"bvid": {bvid}, "cid": {strconv.FormatInt(cid, 10)}}
-	first, firstErr := c.playerSubtitles(ctx, "/x/player/v2", params)
+	var first playerSubtitleResponse
+	var firstErr error
+	if aid > 0 {
+		// Match yt-dlp's subtitle endpoint and exact part identity. A readable
+		// legacy AI track must not suppress a WBI-only manual track.
+		first, firstErr = c.playerSubtitles(ctx, "/x/player/wbi/v2", url.Values{"aid": {strconv.FormatInt(aid, 10)}, "cid": {strconv.FormatInt(cid, 10)}})
+		if firstErr != nil && !isSubtitleRateLimited(firstErr) && ctx.Err() == nil {
+			first, firstErr = c.playerSubtitles(ctx, "/x/player/v2", params)
+		}
+	} else {
+		first, firstErr = c.playerSubtitles(ctx, "/x/player/v2", params)
+	}
 	var firstCandidates []playerSubtitle
 	var firstPart subtitles.Part
 	firstPartBuilt := false
@@ -258,29 +336,50 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 	if firstErr == nil {
 		firstCandidates = first.candidates()
 	}
-	if (firstErr != nil || len(firstCandidates) == 0 || !hasSubtitleURL(firstCandidates)) && c.PageFetcher != nil {
+	if code, _ := platformSubtitleError(firstErr); code == http.StatusTooManyRequests {
+		return subtitles.Part{}, firstErr
+	}
+	if hasSubtitleURL(firstCandidates) {
+		firstPart = build(firstCandidates)
+		firstPartBuilt = true
+		if firstPart.Status == "rate_limited" {
+			return firstPart, nil
+		}
+	}
+	if ctx.Err() == nil && (firstErr != nil || len(firstCandidates) == 0 || !hasSubtitleURL(firstCandidates) || readBodies && !subtitlePartHasPreferredBody(firstPart, selectedLanguage)) && c.PageFetcher != nil {
 		var pageResponse playerSubtitleResponse
 		var pageErr error
 		if aid > 0 {
 			pageResponse, pageErr = c.pagePlayerSubtitles(ctx, "/x/player/wbi/v2", bvid, aid, cid)
 		}
+		if isSubtitleRateLimited(pageErr) {
+			return fallbackError(firstCandidates, pageErr), nil
+		}
 		pageCandidates := pageResponse.candidates()
-		if pageErr != nil || !pageResponse.hasTrackList() || len(pageCandidates) > 0 && !hasSubtitleURL(pageCandidates) {
+		if ctx.Err() == nil && (pageErr != nil || !pageResponse.hasTrackList() || len(pageCandidates) > 0 && !hasSubtitleURL(pageCandidates)) {
 			legacyResponse, legacyErr := c.pagePlayerSubtitles(ctx, "/x/player/v2", bvid, aid, cid)
 			if legacyErr == nil && (hasSubtitleURL(legacyResponse.candidates()) || pageErr != nil) {
 				pageResponse, pageErr = legacyResponse, nil
 			} else if pageErr != nil {
 				pageErr = legacyErr
 			}
+			if isSubtitleRateLimited(legacyErr) {
+				return fallbackError(firstCandidates, legacyErr), nil
+			}
 		}
 		if pageErr == nil {
 			pageCandidates := pageResponse.candidates()
-			pageReturnedEmptyTrackList = pageResponse.hasTrackList() && len(pageCandidates) == 0
+			pageReturnedEmptyTrackList = len(firstCandidates) == 0 && pageResponse.hasTrackList() && len(pageCandidates) == 0
 			pageRequiresLogin = pageResponse.NeedLoginSubtitle
 			if len(pageCandidates) > 0 || firstErr != nil || !first.hasTrackList() {
 				first = pageResponse
 				firstErr = nil
-				firstCandidates = pageCandidates
+				firstCandidates = mergeSubtitleCandidates(firstCandidates, pageCandidates, bodies)
+				firstPart = build(firstCandidates)
+				firstPartBuilt = true
+				if firstPart.Status == "rate_limited" {
+					return firstPart, nil
+				}
 			}
 		}
 	}
@@ -288,7 +387,7 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 		if pageRequiresLogin {
 			return loginRequiredSubtitlePart(title), nil
 		}
-		return c.buildSubtitlePart(ctx, nil, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+		return build(nil), nil
 	}
 	if firstErr == nil && (first.NeedLoginSubtitle || pageRequiresLogin) && len(firstCandidates) == 0 {
 		return loginRequiredSubtitlePart(title), nil
@@ -298,19 +397,26 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 	}
 	if len(firstCandidates) > 0 {
 		if hasSubtitleURL(firstCandidates) {
-			firstPart = c.buildSubtitlePart(ctx, firstCandidates, title, readBodies, selectedLanguage, remainingBodyBytes)
-			firstPartBuilt = true
-			// A declared URL can still yield an empty/invalid payload. Treat that
-			// as missing subtitle data and give the signed endpoint a chance.
-			if !readBodies || len(firstPart.Tracks) > 0 {
+			// A lower-priority body is not a successful read of the preferred
+			// declared track. Let another endpoint renew its missing/stale URL.
+			if !readBodies || subtitlePartHasPreferredBody(firstPart, selectedLanguage) {
 				return firstPart, nil
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		if len(firstPart.Tracks) > 0 && !errors.Is(err, context.Canceled) {
+			return firstPart, nil
+		}
+		return subtitles.Part{}, err
 	}
 
 	key, keyErr := c.mixinKey(ctx)
 	if keyErr != nil {
 		if isSubtitleRateLimited(keyErr) {
+			if firstPartBuilt {
+				return fallbackError(firstCandidates, keyErr), nil
+			}
 			return subtitles.Part{}, keyErr
 		}
 		if firstErr != nil {
@@ -320,15 +426,22 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 			if firstPartBuilt {
 				return firstPart, nil
 			}
-			return c.subtitleFallbackError(ctx, firstCandidates, title, keyErr, readBodies, selectedLanguage, remainingBodyBytes), nil
+			return fallbackError(firstCandidates, keyErr), nil
 		}
 		return subtitles.Part{}, keyErr
 	}
 	signed := url.Values{"bvid": {bvid}, "cid": {strconv.FormatInt(cid, 10)}}
+	if aid > 0 {
+		signed.Del("bvid")
+		signed.Set("aid", strconv.FormatInt(aid, 10))
+	}
 	sign(signed, key, time.Now().Unix())
 	second, secondErr := c.playerSubtitles(ctx, "/x/player/wbi/v2", signed)
 	if secondErr != nil {
 		if isSubtitleRateLimited(secondErr) {
+			if firstPartBuilt {
+				return fallbackError(firstCandidates, secondErr), nil
+			}
 			return subtitles.Part{}, secondErr
 		}
 		if len(firstCandidates) > 0 {
@@ -336,12 +449,12 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 				if firstPartBuilt {
 					return firstPart, nil
 				}
-				return c.buildSubtitlePart(ctx, firstCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+				return build(firstCandidates), nil
 			}
-			return c.subtitleFallbackError(ctx, firstCandidates, title, secondErr, readBodies, selectedLanguage, remainingBodyBytes), nil
+			return fallbackError(firstCandidates, secondErr), nil
 		}
 		if errors.Is(secondErr, errNoSubtitleData) && firstErr == nil && first.hasTrackList() {
-			return c.buildSubtitlePart(ctx, firstCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+			return build(firstCandidates), nil
 		}
 		if firstErr != nil && !errors.Is(firstErr, errNoSubtitleData) {
 			return subtitles.Part{}, firstErr
@@ -349,6 +462,9 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 		return subtitles.Part{}, secondErr
 	}
 	if second.NeedLoginSubtitle && len(second.candidates()) == 0 {
+		if len(firstPart.Tracks) > 0 {
+			return firstPart, nil
+		}
 		return loginRequiredSubtitlePart(title), nil
 	}
 	if !second.hasTrackList() {
@@ -356,7 +472,7 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 			if firstPartBuilt {
 				return firstPart, nil
 			}
-			return c.buildSubtitlePart(ctx, firstCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+			return build(firstCandidates), nil
 		}
 		return subtitles.Part{}, errors.New("subtitle API returned no subtitle data")
 	}
@@ -366,14 +482,43 @@ func (c *Client) readSubtitlePart(ctx context.Context, bvid string, aid, cid int
 			if firstPartBuilt {
 				return firstPart, nil
 			}
-			return c.buildSubtitlePart(ctx, firstCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+			return build(firstCandidates), nil
 		}
 		if firstErr != nil && !errors.Is(firstErr, errNoSubtitleData) {
 			return subtitles.Part{}, firstErr
 		}
-		return c.buildSubtitlePart(ctx, secondCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+		return build(secondCandidates), nil
 	}
-	return c.buildSubtitlePart(ctx, secondCandidates, title, readBodies, selectedLanguage, remainingBodyBytes), nil
+	return build(mergeSubtitleCandidates(firstCandidates, secondCandidates, bodies)), nil
+}
+
+func subtitlePartHasPreferredBody(part subtitles.Part, selectedLanguage string) bool {
+	if selectedLanguage != "" {
+		return !subtitles.BilibiliLanguageBodyMissing(part.Languages, part.Tracks, selectedLanguage)
+	}
+	return len(part.Tracks) > 0 && !subtitles.BilibiliPreferredBodyMissing(part.Languages, part.Tracks)
+}
+
+func mergeSubtitleCandidates(previous, incoming []playerSubtitle, bodies map[string]subtitleBodyResult) []playerSubtitle {
+	merged := append([]playerSubtitle(nil), previous...)
+	for _, candidate := range incoming {
+		found := false
+		for i, existing := range merged {
+			if candidate.Language != existing.Language || subtitleSource(candidate) != subtitleSource(existing) {
+				continue
+			}
+			found = true
+			// Keep a readable body; otherwise prefer the renewed nonempty URL.
+			if len(bodies[existing.URL].cues) == 0 && strings.TrimSpace(candidate.URL) != "" {
+				merged[i] = candidate
+			}
+			break
+		}
+		if !found && len(merged) < maxSubtitleTracks {
+			merged = append(merged, candidate)
+		}
+	}
+	return merged
 }
 
 func (c *Client) pageSubtitleView(ctx context.Context, bvid string) (subtitleView, error) {
@@ -427,12 +572,21 @@ func loginRequiredSubtitlePart(title string) subtitles.Part {
 }
 
 func (c *Client) pageSubtitleJSON(ctx context.Context, path string) (envelope, error) {
+	if err := ctx.Err(); err != nil {
+		return envelope{}, err
+	}
+	if err := c.activeSubtitleRestriction(); err != nil {
+		return envelope{}, err
+	}
 	if c.PageFetcher == nil {
 		return envelope{}, errors.New("B站页面字幕桥不可用")
 	}
 	response, err := c.PageFetcher.Fetch(ctx, "bilibili", path, platformfetch.Request{Method: http.MethodGet, Headers: map[string]string{"Accept": "application/json"}})
 	if err != nil {
 		return envelope{}, err
+	}
+	if response.Status == http.StatusTooManyRequests || response.Status == http.StatusPreconditionFailed || response.Status == http.StatusForbidden {
+		return envelope{}, c.restrictedSubtitlePage(response.Status, safeSubtitleText(response.ContentType, 80))
 	}
 	if response.Status != http.StatusOK || response.Body == "" || response.ContentType != "" && !strings.Contains(strings.ToLower(response.ContentType), "json") {
 		return envelope{}, fmt.Errorf("B站页面字幕接口返回 HTTP %d（%s）", response.Status, safeSubtitleText(response.ContentType, 80))
@@ -441,14 +595,40 @@ func (c *Client) pageSubtitleJSON(ctx context.Context, path string) (envelope, e
 	if err := json.Unmarshal([]byte(response.Body), &body); err != nil {
 		return envelope{}, errors.New("B站页面字幕接口返回了无法识别的数据")
 	}
+	switch body.Code {
+	case -401, -352, -412, -799, -509:
+		return envelope{}, c.restrictedSubtitlePage(body.Code, "")
+	}
 	return body, nil
 }
 
-func (c *Client) subtitleFallbackError(ctx context.Context, candidates []playerSubtitle, title string, err error, readBodies bool, selectedLanguage string, remainingBodyBytes *int) subtitles.Part {
-	part := c.buildSubtitlePart(ctx, candidates, title, readBodies, selectedLanguage, remainingBodyBytes)
-	part.Status = "error"
-	part.ErrorCode, part.ErrorMessage = platformSubtitleError(err)
-	return part
+func (c *Client) activeSubtitleRestriction() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	code := ""
+	if time.Now().Before(c.pageRestrictedUntil) {
+		code = c.pageRestrictedCode
+	}
+	if time.Now().Before(c.restrictedUntil) && c.restrictedCode == "429" {
+		code = c.restrictedCode
+	}
+	if code != "" {
+		return &discovery.PlatformError{Message: "B站暂时限制了字幕请求，请等待一分钟后重试。", Code: code, Restricted: true}
+	}
+	return nil
+}
+
+func (c *Client) restrictedSubtitlePage(code int, contentType string) error {
+	var err error
+	if code > 0 {
+		err = c.restrictedHTTP(code, contentType)
+	} else {
+		err = c.restrictedAPI(code)
+	}
+	c.mu.Lock()
+	c.pageRestrictedUntil, c.pageRestrictedCode = time.Now().Add(time.Minute), strconv.Itoa(code)
+	c.mu.Unlock()
+	return err
 }
 
 func (c *Client) playerSubtitles(ctx context.Context, endpoint string, params url.Values) (playerSubtitleResponse, error) {
@@ -457,7 +637,7 @@ func (c *Client) playerSubtitles(ctx context.Context, endpoint string, params ur
 		return playerSubtitleResponse{}, err
 	}
 	if body.Code != 0 {
-		if body.Code == -352 || body.Code == -412 || body.Code == -799 || body.Code == -509 {
+		if body.Code == -401 || body.Code == -352 || body.Code == -412 || body.Code == -799 || body.Code == -509 {
 			return playerSubtitleResponse{}, c.restrictedAPI(body.Code)
 		}
 		return playerSubtitleResponse{}, apiSubtitleError{code: body.Code, message: body.Message}
@@ -483,6 +663,9 @@ type apiSubtitleError struct {
 func (e apiSubtitleError) Error() string { return "bilibili subtitle API error" }
 
 func platformSubtitleError(err error) (int, string) {
+	if err == nil {
+		return 0, ""
+	}
 	var apiErr apiSubtitleError
 	if errors.As(err, &apiErr) {
 		code := apiErr.code
@@ -503,11 +686,44 @@ func platformSubtitleError(err error) (int, string) {
 }
 
 func (c *Client) buildSubtitlePart(ctx context.Context, candidates []playerSubtitle, title string, readBodies bool, selectedLanguage string, remainingBodyBytes *int) subtitles.Part {
+	return c.buildSubtitlePartCached(ctx, candidates, title, readBodies, selectedLanguage, remainingBodyBytes, make(map[string]subtitleBodyResult))
+}
+
+type subtitleBodyResult struct {
+	cues []subtitles.Cue
+	err  error
+}
+
+func (c *Client) buildSubtitlePartCached(ctx context.Context, candidates []playerSubtitle, title string, readBodies bool, selectedLanguage string, remainingBodyBytes *int, bodies map[string]subtitleBodyResult) subtitles.Part {
 	part := subtitles.Part{Title: title, Status: "none", Languages: []subtitles.Language{}, Tracks: []subtitles.Track{}}
 	failedURL := false
+	rateLimited := false
 	if len(candidates) > maxSubtitleTracks {
 		candidates = candidates[:maxSubtitleTracks]
 	}
+	// Spend the bounded prefetch budget on preferred tracks first, rather than
+	// sorting only after a slow low-priority track has consumed the deadline.
+	candidates = append([]playerSubtitle(nil), candidates...)
+	languageOrder := make(map[string]int, len(candidates))
+	for _, candidate := range candidates {
+		language := strings.TrimSpace(candidate.Language)
+		if _, exists := languageOrder[language]; !exists {
+			languageOrder[language] = len(languageOrder)
+		}
+	}
+	less := func(leftLanguage, leftSource, rightLanguage, rightSource string) bool {
+		left, right := subtitlePriority(leftLanguage, leftSource), subtitlePriority(rightLanguage, rightSource)
+		if left != right {
+			return left < right
+		}
+		if leftLanguage != rightLanguage {
+			return languageOrder[leftLanguage] < languageOrder[rightLanguage]
+		}
+		return leftSource != "ai" && rightSource == "ai"
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return less(strings.TrimSpace(candidates[i].Language), subtitleSource(candidates[i]), strings.TrimSpace(candidates[j].Language), subtitleSource(candidates[j]))
+	})
 	for _, candidate := range candidates {
 		language := strings.TrimSpace(candidate.Language)
 		if language == "" || len(language) > 64 {
@@ -524,31 +740,44 @@ func (c *Client) buildSubtitlePart(ctx context.Context, candidates []playerSubti
 		hasURL := strings.TrimSpace(candidate.URL) != ""
 		part.Languages = append(part.Languages, subtitles.Language{Language: language, Label: label, Automatic: source == "ai", Source: source, HasURL: hasURL})
 		selected := selectedLanguage == "" || language == selectedLanguage
-		if !hasURL || !readBodies || !selected || remainingBodyBytes != nil && *remainingBodyBytes < minSubtitlePrefetchBudget {
+		if !hasURL || !readBodies || !selected || rateLimited {
 			continue
 		}
-		budget := maxSubtitleBody
-		if remainingBodyBytes != nil && *remainingBodyBytes < budget {
-			budget = *remainingBodyBytes
+		body, cached := bodies[candidate.URL]
+		if !cached {
+			if remainingBodyBytes != nil && *remainingBodyBytes < minSubtitlePrefetchBudget {
+				continue
+			}
+			budget := maxSubtitleBody
+			if remainingBodyBytes != nil && *remainingBodyBytes < budget {
+				budget = *remainingBodyBytes
+			}
+			cues, bytesRead, err := c.fetchSubtitleCuesBudget(ctx, candidate.URL, budget)
+			if remainingBodyBytes != nil {
+				*remainingBodyBytes -= bytesRead
+			}
+			body = subtitleBodyResult{cues: cues, err: err}
+			bodies[candidate.URL] = body
 		}
-		cues, bytesRead, err := c.fetchSubtitleCuesBudget(ctx, candidate.URL, budget)
-		if remainingBodyBytes != nil {
-			*remainingBodyBytes -= bytesRead
-		}
-		if err != nil || len(cues) == 0 {
+		if body.err != nil || len(body.cues) == 0 {
 			failedURL = true
-			if err != nil {
-				part.ErrorMessage = safeSubtitleText(err.Error(), 160)
+			if body.err != nil {
+				part.ErrorMessage = safeSubtitleText(body.err.Error(), 160)
+				var apiErr apiSubtitleError
+				if errors.As(body.err, &apiErr) && apiErr.code == http.StatusTooManyRequests {
+					rateLimited = true
+					part.ErrorCode, part.ErrorMessage = platformSubtitleError(body.err)
+				}
 			}
 			continue
 		}
-		part.Tracks = append(part.Tracks, subtitles.Track{Language: language, Label: label, Automatic: source == "ai", Source: source, Cues: cues})
+		part.Tracks = append(part.Tracks, subtitles.Track{Language: language, Label: label, Automatic: source == "ai", Source: source, Cues: body.cues})
 	}
 	sort.SliceStable(part.Tracks, func(i, j int) bool {
-		return subtitleTrackPriority(part.Tracks[i]) < subtitleTrackPriority(part.Tracks[j])
+		return less(part.Tracks[i].Language, part.Tracks[i].Source, part.Tracks[j].Language, part.Tracks[j].Source)
 	})
 	sort.SliceStable(part.Languages, func(i, j int) bool {
-		return subtitleLanguagePriority(part.Languages[i]) < subtitleLanguagePriority(part.Languages[j])
+		return less(part.Languages[i].Language, part.Languages[i].Source, part.Languages[j].Language, part.Languages[j].Source)
 	})
 	if len(part.Tracks) > 0 {
 		for i := range part.Tracks {
@@ -584,6 +813,9 @@ func (c *Client) buildSubtitlePart(ctx context.Context, candidates []playerSubti
 			}
 		}
 	}
+	if rateLimited {
+		part.Status = "rate_limited"
+	}
 	return part
 }
 
@@ -593,7 +825,7 @@ func isSubtitleRateLimited(err error) bool {
 }
 
 func subtitleSource(candidate playerSubtitle) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(candidate.Language)), "ai-") || candidate.AIType > 0 || candidate.AIStatus > 0 || candidate.Type == 1 {
+	if candidate.IsAI || strings.HasPrefix(strings.ToLower(strings.TrimSpace(candidate.Language)), "ai-") || candidate.AIType > 0 || candidate.AIStatus > 0 || candidate.Type == 1 {
 		return "ai"
 	}
 	return "cc"
@@ -617,21 +849,14 @@ func subtitleTrackPriority(track subtitles.Track) int {
 }
 
 func subtitlePriority(language, source string) int {
-	automaticChinese := strings.HasPrefix(strings.ToLower(strings.TrimSpace(language)), "ai-")
-	language = normalizedSubtitleLanguage(language)
-	simplifiedChinese := isSimplifiedChineseSubtitleLanguage(language)
-	if automaticChinese && (language == "zh" || language == "cmn" || language == "zho" || language == "chi") {
-		if source == "ai" {
-			return 1
-		}
+	priority := subtitles.BilibiliTrackPriority(language, source == "ai")
+	// The native prefetch budget historically treats unrelated languages as one
+	// broad tier. Keep that bounded-read behavior stable while the shared
+	// priority still distinguishes Chinese CC from Chinese AI.
+	if priority >= 4 {
+		return 4
 	}
-	if simplifiedChinese && source == "cc" {
-		return 0
-	}
-	if simplifiedChinese && source == "ai" {
-		return 1
-	}
-	return 2
+	return priority
 }
 
 func normalizedSubtitleLanguage(language string) string {
@@ -685,7 +910,13 @@ func (c *Client) fetchSubtitleCuesBudget(ctx context.Context, raw string, budget
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("User-Agent", userAgent)
+	requestUserAgent := userAgent
+	if c.userAgentProvider != nil {
+		if value := c.userAgentProvider(req.URL.String()); value != "" {
+			requestUserAgent = value
+		}
+	}
+	req.Header.Set("User-Agent", requestUserAgent)
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 	req.Header.Set("Accept", "application/json")
 	client := *c.http
@@ -699,6 +930,12 @@ func (c *Client) fetchSubtitleCuesBudget(ctx context.Context, raw string, budget
 	defer response.Body.Close()
 	contentType := safeSubtitleText(response.Header.Get("Content-Type"), 80)
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusTooManyRequests {
+			// Preserve the restriction across explicit refreshes, not only the
+			// remaining candidates in this read.
+			_ = c.restrictedHTTP(response.StatusCode, contentType)
+			return nil, 0, apiSubtitleError{code: response.StatusCode, message: "字幕 CDN 暂时限制请求（HTTP 429），请稍后重试。"}
+		}
 		return nil, 0, fmt.Errorf("字幕 CDN 返回 HTTP %d（%s）。", response.StatusCode, contentType)
 	}
 	if !strings.Contains(strings.ToLower(contentType), "json") {

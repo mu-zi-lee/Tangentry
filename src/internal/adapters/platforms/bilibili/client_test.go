@@ -162,7 +162,7 @@ func TestCreatorVideosRiskResponseEntersCooldownWithoutLegacyRetry(t *testing.T)
 }
 
 func TestRestrictedResponseIsAnErrorAndCoolsDown(t *testing.T) {
-	for _, code := range []string{"http412", "-352", "-799"} {
+	for _, code := range []string{"http412", "-401", "-352", "-799"} {
 		t.Run(code, func(t *testing.T) {
 			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

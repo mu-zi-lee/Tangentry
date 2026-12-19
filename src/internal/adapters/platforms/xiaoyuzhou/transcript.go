@@ -37,7 +37,7 @@ func (c *Client) Transcript(ctx context.Context, id, token string) (subtitles.Do
 		return doc, subtitles.ErrInvalid
 	}
 	if token == "" {
-		return doc, nil
+		return doc, subtitles.ErrLogin
 	}
 	fetch := func(method, raw string, body []byte, auth bool) ([]byte, error) {
 		req, _ := http.NewRequestWithContext(ctx, method, raw, bytes.NewReader(body))
@@ -56,6 +56,9 @@ func (c *Client) Transcript(ctx context.Context, id, token string) (subtitles.Do
 			res, err = client.Do(req)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, subtitles.ErrUnavailable
 		}
 		defer res.Body.Close()

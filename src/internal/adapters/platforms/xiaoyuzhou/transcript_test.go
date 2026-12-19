@@ -2,10 +2,13 @@ package xiaoyuzhou
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"tangentry/internal/subtitles"
 )
 
 type transcriptTransport func(*http.Request) (*http.Response, error)
@@ -48,8 +51,33 @@ func TestOfficialTranscriptUsesNativeMediaAndIsolatesToken(t *testing.T) {
 		t.Fatalf("invalid transcript: %+v %v", doc, err)
 	}
 	_, err = c.Transcript(context.Background(), id, "")
-	if err != nil || calls != 3 {
-		t.Fatal("anonymous access requested private transcript")
+	if !errors.Is(err, subtitles.ErrLogin) || calls != 3 {
+		t.Fatal("missing login must not masquerade as absent captions or call private API", err)
+	}
+}
+
+func TestOfficialTranscriptPreservesAccessAndCancellationErrors(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		want   error
+	}{{http.StatusUnauthorized, subtitles.ErrLogin}, {http.StatusForbidden, subtitles.ErrRestricted}, {http.StatusTooManyRequests, subtitles.ErrRestricted}} {
+		calls := 0
+		c := &Client{HTTP: &http.Client{Transport: transcriptTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader("private diagnostic")), Header: make(http.Header)}, nil
+		})}}
+		_, err := c.Transcript(context.Background(), "6accb466000000001802b69b", "synthetic-token")
+		if !errors.Is(err, test.want) || calls != 1 || strings.Contains(err.Error(), "private") {
+			t.Fatal("access failure was retried, hidden or exposed", err, calls)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := &Client{HTTP: &http.Client{Transport: transcriptTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	})}}
+	if _, err := c.Transcript(ctx, "6accb466000000001802b69b", "synthetic-token"); !errors.Is(err, context.Canceled) {
+		t.Fatal("request cancellation was replaced by generic unavailability", err)
 	}
 }
 

@@ -6,7 +6,7 @@ import type { ContentItem, SubtitleAvailability, SubtitleCue, SubtitleLanguage, 
 import { selectedSubtitleAvailability, subtitleDocumentMessage, subtitlePartMessage } from './subtitleAvailability'
 import { subtitlePriority, useSubtitles } from './useSubtitles'
 import { preferredSubtitleLanguage, subtitleTrackMatchesTarget } from './subtitleLanguageMatch'
-import { availableSubtitleLanguages, resolveNativeSubtitleTarget } from './nativeSubtitleTarget'
+import { availableSubtitleLanguages, resolveNativeSubtitleTarget, preferredReadableSubtitleTrack, readableSubtitleChoices } from './nativeSubtitleTarget'
 import { activeSubtitleCue } from './activeCue'
 import { TranscriptionControls } from './TranscriptionControls'
 import { transcriptParagraphs, transcriptSeparator, transcriptText } from './transcriptParagraphs'
@@ -103,21 +103,21 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
   const list = useRef<HTMLOListElement>(null)
   const doc = subtitles.document
   const platformChoices = useMemo(() => source === 'bilibili' || source === 'youtube' ? doc?.languages?.length ? doc.languages : doc?.parts?.[0]?.languages ?? emptySubtitleLanguages : emptySubtitleLanguages, [source, doc?.languages, doc?.parts])
-  const choices = useMemo(() => platformChoices.length ? [...platformChoices, ...(doc?.tracks ?? []).filter(track => !platformChoices.some(candidate => candidate.language === track.language))] : doc?.tracks ?? [], [platformChoices, doc?.tracks])
-  const defaultChoices = useMemo(() => subtitles.origin === 'saved' ? subtitles.saved.map(value => value.track) : choices, [subtitles.origin, subtitles.saved, choices])
+  const choices = useMemo(() => readableSubtitleChoices(platformChoices, doc?.tracks ?? []), [platformChoices, doc?.tracks])
+  const defaultChoices = useMemo(() => subtitles.origin === 'saved' ? subtitles.saved.map(value => value.track) : doc?.tracks.length ? doc.tracks : choices, [subtitles.origin, subtitles.saved, doc?.tracks, choices])
   const savedSelection = subtitles.saved.find(value => value.selected)
-  const hasManualSelection = manualSelection || !language && Boolean(savedSelection)
-  const defaultLanguage = savedSelection?.track.language ?? defaultChoices.slice().sort((left, right) => subtitlePriority(left) - subtitlePriority(right))[0]?.language
+  const hasManualSelection = manualSelection || subtitles.origin === 'saved' && !language && Boolean(savedSelection)
+  const defaultLanguage = (subtitles.origin === 'saved' ? savedSelection?.track.language : undefined) ?? defaultChoices.slice().sort((left, right) => subtitlePriority(left) - subtitlePriority(right))[0]?.language
   const selectedLanguage = language || defaultLanguage
   const targetCandidate = assistance?.targetLanguage ? preferredSubtitleLanguage(platformChoices, assistance.targetLanguage) : undefined
   const loadedSourceTrack = subtitles.origin === 'saved'
     ? subtitles.saved.find(candidate => candidate.track.language === selectedLanguage)?.track
-    : doc?.tracks.find(candidate => candidate.language === selectedLanguage)
+    : preferredReadableSubtitleTrack(doc?.tracks ?? [], selectedLanguage ?? '')
   const sourceTrack = sourceTrackOverride ?? loadedSourceTrack ?? (!selectedLanguage ? doc?.tracks.reduce<SubtitleTrack | undefined>((best, candidate) => !best || subtitlePriority(candidate) < subtitlePriority(best) ? candidate : best, undefined) : undefined)
   const automaticContentID = source === 'podcast' || source === 'local' ? item.platformId : `${source}:${item.platformId}`
   const automatic = useAutomaticSubtitles({
     contentId: automaticContentID,
-    enabled: (item.kind === 'audio' || item.kind === 'video') && !subtitles.loading,
+    enabled: (item.kind === 'audio' || item.kind === 'video') && !subtitles.loading && subtitles.localKnown && !subtitles.error && subtitles.platformDocument?.status === 'none',
     hasFormalTrack: Boolean(sourceTrack?.cues.length || subtitles.saved.some(value => value.track.cues.length)),
     playing,
     ended,
@@ -185,12 +185,16 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
     setManualSelection(false)
   }, [item.platformId, source])
   useEffect(() => {
-    if (previousTargetLanguage.current !== assistance?.targetLanguage) {
+    // The assistance object briefly disappears while a manual refresh clears
+    // its source track. That is not a translation-target change and must not
+    // pin the pre-refresh body as an override.
+    if (assistance?.targetLanguage && previousTargetLanguage.current !== assistance.targetLanguage) {
+      const changed = previousTargetLanguage.current !== undefined
       previousTargetLanguage.current = assistance?.targetLanguage
-      if (sourceTrack) setSourceTrackOverride(sourceTrack)
+      if (changed && sourceTrack && !subtitles.loading && !manualSelection) setSourceTrackOverride(sourceTrack)
       attemptedLanguage.current = ''
     }
-  }, [assistance?.targetLanguage, sourceTrack])
+  }, [assistance?.targetLanguage, sourceTrack, subtitles.loading, manualSelection])
   useEffect(() => { setExcerptError('') }, [item.platformId, source, trackHash, sourceTrackHash])
   function excerpt(selected: readonly SubtitleCue[], radius = excerptRadius) {
     if (!sourceTrack || !onNoteAt) return
@@ -291,6 +295,13 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
   }
 
   const clearSourceConfirmation = () => { setConfirmSave(null); setDeleteLanguage(null); setAutomaticResetConfirm(false); setSourceDetailsOpen(false) }
+  const refreshPlatform = () => {
+    clearSourceConfirmation()
+    setSourceTrackOverride(null)
+    attemptedLanguage.current = ''
+    setVisibleCount(200)
+    void subtitles.read(manualSelection ? selectedLanguage : undefined)
+  }
   const toggleTool = (tool: NonNullable<typeof activeTool>) => {
     clearSourceConfirmation()
     setActiveTool(current => current === tool ? null : tool)
@@ -318,7 +329,7 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
       {choices.length > 0 &&
       <label className="subtitle-language"><span className="visually-hidden">字幕语言</span><Select aria-label="字幕语言" value={nativeRead.failed ? sourceTrack?.language ?? selectedLanguage ?? '' : displayLanguage ?? track?.language ?? ''} disabled={subtitles.pending} onChange={event => {
         const selected = event.target.value
-        const loaded = doc?.tracks.find(value => value.language === selected) ?? subtitles.platformDocument?.tracks.find(value => value.language === selected)
+        const loaded = preferredReadableSubtitleTrack(doc?.tracks ?? [], selected) ?? preferredReadableSubtitleTrack(subtitles.platformDocument?.tracks ?? [], selected)
         setLanguage(selected); setSourceTrackOverride(loaded ?? null); setManualSelection(true); setVisibleCount(200)
         const candidate = choices.find(value => value.language === selected)
         if (!loaded && (!candidate || !('hasUrl' in candidate) || candidate.hasUrl !== false) && !doc?.tracks.some(value => value.language === selected)) {
@@ -347,6 +358,8 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
     </div>
     {desiredNative && nativeRead.status === 'loading' && <p className="subtitle-native-read-state" role="status">正在读取{desiredNative.label}平台字幕…</p>}
     {desiredNative && nativeRead.status === 'error' && <p className="subtitle-native-read-state" role="alert">{subtitles.languageRead?.error || '平台目标字幕暂时无法读取。'}已切换为当前源字幕，可使用 AI 翻译。</p>}
+    {manualSelection && !desiredNative && !subtitles.error && subtitles.languageRead?.language === selectedLanguage && subtitles.languageRead.status === 'error' && <p className="subtitle-error" role="alert">{subtitles.languageRead.error || '这条字幕正文暂时无法读取。'}{track && ' 下方保留上一次获取的结果。'}</p>}
+    {source === 'bilibili' && track && !(manualSelection && subtitles.languageRead?.status === 'error') && !subtitles.loading && !subtitles.error && doc?.errorMessage && ['rate_limited', 'login_required', 'error'].includes(doc.status) && <p className="subtitle-native-read-state" role="status">{doc.errorMessage}</p>}
     <div id={`${settingsId}-translation`} className="subtitle-inline-panel" role="region" aria-label="字幕翻译设置" hidden={activeTool !== 'translation'}>
       <div className="subtitle-panel-heading"><h3>字幕翻译</h3><Button variant="quiet" iconOnly className="icon-button subtitle-inline-close" aria-label="关闭字幕翻译" onClick={closeTool}><X size={15}/></Button></div>
       {canTranslate && <div className="subtitle-assistance">{assistance.controls}</div>}
@@ -367,7 +380,7 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
         <span className="subtitle-local-status" role="status">{subtitles.notice || localStatus}</span>
         {track?.mismatch && <div className="subtitle-source-warning" role="status"><TriangleAlert size={14} aria-hidden="true"/><span>字幕疑似不符</span><Button variant="quiet" type="button" className="text-button" onClick={revealTranscription}>改用转录</Button></div>}
         <div className="subtitle-source-actions">
-          {subtitles.loading ? <Button variant="secondary" className="button button-secondary" onClick={subtitles.cancel}><X size={14}/>取消获取</Button> : <Button variant="secondary" className="button button-secondary" disabled={subtitles.pending} onClick={() => { clearSourceConfirmation(); setVisibleCount(200); if (subtitles.origin === 'saved') void subtitles.reloadSaved(); else void subtitles.read() }}><RefreshCw size={14}/>{subtitles.origin === 'saved' ? '重新读取本机字幕' : doc ? '重新获取字幕' : '读取字幕'}</Button>}
+          {subtitles.loading ? <Button variant="secondary" className="button button-secondary" onClick={subtitles.cancel}><X size={14}/>取消获取</Button> : <><Button variant="secondary" className="button button-secondary" disabled={subtitles.pending} onClick={refreshPlatform}><RefreshCw size={14}/>{doc ? '重新获取字幕' : '读取字幕'}</Button>{subtitles.origin === 'saved' && <Button variant="quiet" disabled={subtitles.pending} onClick={() => { setSourceTrackOverride(null); void subtitles.reloadSaved() }}>重新读取本机字幕</Button>}</>}
           {track && (subtitles.origin === 'platform' ? <Button variant="secondary" className="button button-secondary" disabled={!subtitles.localKnown || subtitles.loading || subtitles.pending} onClick={() => { setDeleteLanguage(null); if (subtitles.saved.some(value => value.track.language === track.language)) setConfirmSave(track); else void subtitles.save(track) }}><Save size={14}/>{subtitles.pending ? '正在保存' : '保存此语言到本机'}</Button> : <Tooltip content="移除此语言的本机字幕"><Button variant="quiet" iconOnly className="icon-button" aria-label="移除此语言的本机字幕" disabled={!subtitles.localKnown || subtitles.pending || subtitles.localLoading} onClick={() => { setConfirmSave(null); setDeleteLanguage(track.language) }}><Trash2 size={15}/></Button></Tooltip>)}
         </div>
         {doc && <Tooltip content="字幕来源详情"><Button variant="quiet" iconOnly className="icon-button" aria-label="字幕来源详情" aria-expanded={sourceDetailsOpen} aria-controls={`${settingsId}-source-details`} onClick={() => setSourceDetailsOpen(value => !value)}><Info size={16}/></Button></Tooltip>}
@@ -379,8 +392,8 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
       {deleteLanguage && <div className="saved-subtitle-confirm"><p>移除 {deleteLanguage} 的本机字幕？笔记和视频文件保留。</p><Button variant="secondary" className="button button-secondary" disabled={subtitles.pending} onClick={() => setDeleteLanguage(null)}>保留本机字幕</Button><Button variant="primary" className="button button-primary" disabled={!subtitles.localKnown || subtitles.pending || subtitles.localLoading} onClick={() => { void subtitles.remove(deleteLanguage).then(ok => { if (ok) setDeleteLanguage(null) }) }}>确认移除字幕</Button></div>}
     {doc && <div id={`${settingsId}-source-details`} className="subtitle-source-details" hidden={!sourceDetailsOpen}>
       {track?.mismatch && <p className="subtitle-note">字幕与标题的相关性较低，请核对是否对应当前视频。也可以重新获取字幕或改用转录。</p>}
-      {source === 'youtube' && <p className="subtitle-note">简体中文 CC 优先，其次简体中文 AI，再到其他语言。翻译目标有平台字幕时直接使用平台轨道。</p>}
-      {doc.parts && <div className="subtitle-parts" aria-label="各分 P 字幕状态">{doc.parts.map(part => { const presentation = subtitlePartMessage(part); const current = part.page === doc.part; const retry = presentation.action === '重试' || presentation.action === '稍后重试'; const candidates = part.languages.map(candidate => `${candidate.label} · ${candidate.source === 'cc' ? 'CC' : candidate.source === 'yt-dlp' ? 'yt-dlp' : 'AI'}${candidate.hasUrl ? '' : '（字幕地址为空）'}`).join('、'); return <div key={`${part.page}-${part.cid}`} className={`subtitle-part-status subtitle-part-${presentation.tone}`}><span>第 {part.page} 分 P{part.title ? ` · ${part.title}` : ''}</span><span>{presentation.message}</span>{candidates && <span className="subtitle-part-candidates">字幕候选：{candidates}</span>}{current && retry && <Button variant="quiet" type="button" className="text-button" onClick={() => void subtitles.read()}>{presentation.action}</Button>}{retry && !current && <span className="subtitle-part-retry-note">如需重试，请重新获取全部分 P 字幕。</span>}{current && presentation.action === '去账号设置' && <a className="text-button" href="/tools#accounts">去账号设置</a>}{current && (presentation.action === '改用转录' || presentation.action === '转录') && <Button variant="quiet" type="button" className="text-button" onClick={revealTranscription}>{presentation.action === '转录' ? '转录' : '改用转录'}</Button>}{presentation.action === '去账号设置' && !current && <a className="text-button" href="/tools#accounts">去账号设置</a>}</div> })}</div>}
+      {source === 'youtube' && <p className="subtitle-note">优先读取人工字幕，其次原语言自动字幕；同类原文字幕内优先简体中文。平台翻译按目标语言单独读取，读取失败时保留原文。</p>}
+      {doc.parts && <div className="subtitle-parts" aria-label="各分 P 字幕状态">{doc.parts.map(part => { const presentation = subtitlePartMessage(part); const current = part.page === doc.part; const retry = presentation.action === '重试' || presentation.action === '稍后重试'; const candidates = part.languages.map(candidate => `${candidate.label} · ${candidate.source === 'cc' ? 'CC' : candidate.source === 'yt-dlp' ? 'yt-dlp' : 'AI'}${candidate.hasUrl ? '' : '（字幕地址为空）'}`).join('、'); return <div key={`${part.page}-${part.cid}`} className={`subtitle-part-status subtitle-part-${presentation.tone}`}><span>第 {part.page} 分 P{part.title ? ` · ${part.title}` : ''}</span><span>{presentation.message}</span>{candidates && <span className="subtitle-part-candidates">字幕候选：{candidates}</span>}{current && retry && <Button variant="quiet" type="button" className="text-button" disabled={subtitles.loading || subtitles.pending} onClick={refreshPlatform}>{presentation.action}</Button>}{retry && !current && <span className="subtitle-part-retry-note">如需重试，请重新获取全部分 P 字幕。</span>}{current && presentation.action === '去账号设置' && <a className="text-button" href="/tools#accounts">去账号设置</a>}{current && (presentation.action === '改用转录' || presentation.action === '转录') && <Button variant="quiet" type="button" className="text-button" onClick={revealTranscription}>{presentation.action === '转录' ? '转录' : '改用转录'}</Button>}{presentation.action === '去账号设置' && !current && <a className="text-button" href="/tools#accounts">去账号设置</a>}</div> })}</div>}
     </div>}
     {track?.automatic && track.source === 'automatic' && <div className="saved-subtitle-actions"><Button variant="secondary" className="button button-secondary" disabled={automaticResetting || subtitles.pending || subtitles.localLoading} onClick={() => setAutomaticResetConfirm(true)}><RefreshCw size={15}/>{automaticResetting ? '正在准备重新生成' : '重新生成自动字幕'}</Button><span className="field-hint">当前版本会保留在字幕历史中。</span></div>}
     </div>
@@ -392,7 +405,7 @@ export function SubtitleReader({ item, source = 'bilibili', position = null, end
     {subtitles.localError && <p className="subtitle-error" role="alert">{subtitles.localError} {source==='local'?'请重试读取本机字幕。':'本机保存暂不可用，平台字幕仍可读取。'}</p>}
     {writeNotice && <div className="subtitle-save-notice" role="status"><TriangleAlert size={16} aria-hidden="true"/><span>字幕未保存，请重新读取本机字幕后重试。</span><Button variant="quiet" className="text-button" onClick={() => { setActiveTool('source'); setWriteNotice(''); requestAnimationFrame(() => reader.current?.querySelector<HTMLElement>('.subtitle-source-panel')?.scrollIntoView({ block: 'nearest' })) }}>查看</Button><Button variant="quiet" iconOnly className="icon-button" aria-label="关闭字幕保存提示" title="关闭提示" onClick={() => setWriteNotice('')}><X size={14}/></Button></div>}
     {subtitles.error && <p className="subtitle-error" role="alert">{subtitles.error}{doc && ' 下方保留上一次获取的结果。'}</p>}
-    {!doc?.parts?.length && doc && ['rate_limited', 'api_empty', 'login_required', 'error'].includes(doc.status) && <div className={doc.status === 'error' ? 'subtitle-error' : 'subtitle-empty'} role={doc.status === 'error' ? 'alert' : 'status'}><p>{subtitleDocumentMessage(doc.status, doc.errorCode, doc.errorMessage)}</p>{doc.status !== 'api_empty' && doc.status !== 'login_required' && <Button variant="quiet" type="button" className="text-button" onClick={() => void subtitles.read()}>{doc.status === 'rate_limited' ? '稍后重试' : '重试'}</Button>}{(doc.status === 'api_empty' || doc.status === 'login_required') && <a href="/tools#accounts">去账号设置</a>}</div>}
+    {!doc?.parts?.length && doc && ['rate_limited', 'api_empty', 'login_required', 'error'].includes(doc.status) && <div className={doc.status === 'error' ? 'subtitle-error' : 'subtitle-empty'} role={doc.status === 'error' ? 'alert' : 'status'}><p>{subtitleDocumentMessage(doc.status, doc.errorCode, doc.errorMessage)}</p>{doc.status !== 'api_empty' && doc.status !== 'login_required' && <Button variant="quiet" type="button" className="text-button" disabled={subtitles.loading || subtitles.pending} onClick={refreshPlatform}>{doc.status === 'rate_limited' ? '稍后重试' : '重试'}</Button>}{(doc.status === 'api_empty' || doc.status === 'login_required') && <a href="/tools#accounts">去账号设置</a>}</div>}
     {excerptError && <div className="subtitle-excerpt-error" role="alert"><span>{excerptError}</span><Button variant="quiet" className="text-button" onClick={() => { setMode('read'); setLoop(false); setExcerptRadius(0); rememberExcerptRadius(0); setExcerptError('') }}>改用本句</Button></div>}
     {!doc?.parts?.length && doc?.status === 'none' && <p className="subtitle-note" role="status">{source === 'local' ? `没有已保存的本机字幕。当前${item.platformId.startsWith('xiaohongshu:')?'小红书':'抖音'}适配不读取平台原字幕，可主动转录。` : source === 'podcast' ? '还没有逐字字幕，可以按需转录。' : source === 'youtube' ? '这个视频暂无可用的原始字幕，可以按需转录。' : '第一分 P 暂无可用字幕，可以按需转录。'}</p>}
     <div id={`${settingsId}-transcription`} className="subtitle-inline-panel subtitle-transcription-panel" role="region" aria-label="转录字幕" hidden={fetchingSubtitles || (Boolean(track) && activeTool !== 'transcription') || (!track && activeTool !== null && activeTool !== 'transcription')}>

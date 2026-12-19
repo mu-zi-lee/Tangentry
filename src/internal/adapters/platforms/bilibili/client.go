@@ -44,19 +44,22 @@ type creatorArchiveResponse struct {
 }
 
 type Client struct {
-	http              *http.Client
-	baseURL           string
-	cookie            string
-	cookieProvider    func(string) string
-	userAgentProvider func(string) string
-	mu                sync.Mutex
-	key               string
-	keyExpires        time.Time
-	restrictedUntil   time.Time
-	videoFallback     VideoExtractor
-	playbackFallback  PlaybackExtractor
-	refresher         *CredentialRefresher
-	PageFetcher       platformfetch.Fetcher
+	http                *http.Client
+	baseURL             string
+	cookie              string
+	cookieProvider      func(string) string
+	userAgentProvider   func(string) string
+	mu                  sync.Mutex
+	key                 string
+	keyExpires          time.Time
+	restrictedUntil     time.Time
+	restrictedCode      string
+	pageRestrictedUntil time.Time
+	pageRestrictedCode  string
+	videoFallback       VideoExtractor
+	playbackFallback    PlaybackExtractor
+	refresher           *CredentialRefresher
+	PageFetcher         platformfetch.Fetcher
 }
 
 // A generic media extractor is optional; platform failures remain errors if it also fails.
@@ -180,6 +183,7 @@ func (c *Client) coolDownIfRestricted(err error) {
 	}
 	c.mu.Lock()
 	c.restrictedUntil = time.Now().Add(time.Minute)
+	c.restrictedCode = restricted.Code
 	c.mu.Unlock()
 }
 

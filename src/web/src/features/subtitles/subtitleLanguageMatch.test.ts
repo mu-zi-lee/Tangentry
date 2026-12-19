@@ -27,6 +27,18 @@ describe('subtitle language matching', () => {
     expect(values.slice().sort((left, right) => subtitlePriority(left) - subtitlePriority(right)).map(value => value.language)).toEqual(['zh-CN', 'ai-zh-Hans', 'zh-TW'])
   })
 
+  it('prefers generic manual Chinese over generic automatic Chinese', () => {
+    const values = [
+      { language: 'ai-zh', label: '简体 AI', automatic: true, source: 'ai' },
+      { language: 'zh', label: '中文 CC', automatic: false, source: 'cc' },
+    ]
+    expect(values.slice().sort((left, right) => subtitlePriority(left) - subtitlePriority(right)).map(value => value.language)).toEqual(['zh', 'ai-zh'])
+  })
+
+  it('treats the ai language marker as automatic even without a separate flag', () => {
+    expect(subtitlePriority({ language: 'ai-zh-Hans' })).toBeGreaterThan(subtitlePriority({ language: 'zh-Hans' }))
+  })
+
   it('does not treat an unspecified Chinese track as an explicit script match', () => {
     expect(matchesSubtitleLanguage('zh', 'zh-Hans')).toBe(false)
     expect(matchesSubtitleLanguage('zh', 'zh-Hant')).toBe(false)

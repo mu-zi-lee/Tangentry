@@ -137,6 +137,39 @@ func TestPublicRSSTranscriptPersistsAndPreservesUserEdits(t *testing.T) {
 	}
 }
 
+func TestPodcastRefreshReadsPlatformWithoutOverwritingSavedEdits(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "refresh-podcast.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	saved := subtitles.NewSavedService(store)
+	id := "xiaoyuzhou:686000000000000000000001"
+	track := subtitles.Track{Language: "zh-Hans", Label: "Edited", Cues: []subtitles.Cue{{Start: 0, End: 1, Text: "User edit"}}}
+	if _, err := saved.SaveSelected(context.Background(), id, track, 0); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	h := New(nil, nil, nil, Options{SavedSubtitles: saved, PodcastCaptions: func(context.Context, string) (subtitles.Document, error) {
+		calls++
+		fresh := track
+		fresh.Cues = []subtitles.Cue{{Start: 0, End: 1, Text: "Fresh platform transcript"}}
+		return subtitles.Document{Status: "available", Tracks: []subtitles.Track{fresh}}, nil
+	}})
+	w := storageRequest(h, "GET", "/api/subtitles/podcast?contentId="+id+"&refresh=1", "", "")
+	if w.Code != 200 || calls != 1 || !strings.Contains(w.Body.String(), "Fresh platform transcript") {
+		t.Fatal("refresh did not reach platform", w.Code, w.Body, calls)
+	}
+	values, err := saved.List(context.Background(), id)
+	if err != nil || len(values) != 1 || !values[0].Selected || values[0].Track.Cues[0].Text != "User edit" {
+		t.Fatal("refresh overwrote saved edit or selection", values, err)
+	}
+	w = storageRequest(h, "GET", "/api/subtitles/podcast?contentId="+id, "", "")
+	if w.Code != 200 || calls != 1 || !strings.Contains(w.Body.String(), "User edit") {
+		t.Fatal("ordinary read lost saved edit", w.Code, w.Body, calls)
+	}
+}
+
 func TestPublicRSSTranscriptFailureCanRetryWithoutSavingEmptyResult(t *testing.T) {
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "retry-podcast.db"))
 	if err != nil {
@@ -171,5 +204,30 @@ func TestPublicRSSTranscriptFailureCanRetryWithoutSavingEmptyResult(t *testing.T
 		if w.Code != 200 || !strings.Contains(w.Body.String(), "Recovered") || calls != 2 {
 			t.Fatal("retry or cache failed", w.Code, w.Body, calls)
 		}
+	}
+}
+
+func TestPodcastLoginFailureDoesNotEraseSavedTranscript(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "login-podcast.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	saved := subtitles.NewSavedService(store)
+	id := "xiaoyuzhou:686000000000000000000001"
+	track := subtitles.Track{Language: "zh-Hans", Label: "Saved", Cues: []subtitles.Cue{{Start: 0, End: 1, Text: "Preserved saved transcript"}}}
+	if _, err := saved.Save(context.Background(), id, track, 0); err != nil {
+		t.Fatal(err)
+	}
+	h := New(nil, nil, nil, Options{SavedSubtitles: saved, PodcastCaptions: func(context.Context, string) (subtitles.Document, error) {
+		return subtitles.Document{}, subtitles.ErrLogin
+	}})
+	w := storageRequest(h, "GET", "/api/subtitles/podcast?contentId="+id+"&refresh=1", "", "")
+	if w.Code != 401 || !strings.Contains(w.Body.String(), "subtitles_login_required") || !strings.Contains(w.Body.String(), "小宇宙") || strings.Contains(w.Body.String(), "YouTube") {
+		t.Fatal("missing login was reported as absent captions", w.Code, w.Body)
+	}
+	w = storageRequest(h, "GET", "/api/subtitles/podcast?contentId="+id, "", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Preserved saved transcript") {
+		t.Fatal("failed refresh erased saved transcript", w.Code, w.Body)
 	}
 }

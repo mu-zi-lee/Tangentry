@@ -26,7 +26,12 @@ func (t *Toolkit) ReadSubtitles(ctx context.Context, bvid string) (subtitles.Doc
 	}
 	ctx, cancel := context.WithTimeout(ctx, 28*time.Second)
 	defer cancel()
-	args := []string{"--ignore-config", "--no-playlist", "--no-cache-dir", "--simulate", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "all,-danmaku", "--dump-single-json", "--socket-timeout", "10", "--retries", "0"}
+	args := []string{"--ignore-config", "--no-playlist", "--no-cache-dir", "--simulate", "--skip-download", "--ignore-no-formats-error", "--write-subs", "--write-auto-subs", "--sub-format", "srt", "--sub-langs", "all,-danmaku", "--dump-single-json", "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0"}
+	if t.credentials != nil {
+		if agent := t.credentials.UserAgent("bilibili"); agent != "" {
+			args = append(args, "--user-agent", agent)
+		}
+	}
 	cookieArgs, clean, err := t.cookieArguments("https://www.bilibili.com/video/" + id + "/")
 	if err != nil {
 		return subtitles.Document{}, err
@@ -44,7 +49,7 @@ func (t *Toolkit) ReadSubtitles(ctx context.Context, bvid string) (subtitles.Doc
 		if ctx.Err() != nil {
 			return subtitles.Document{}, ctx.Err()
 		}
-		return subtitles.Document{}, subtitles.ErrUnavailable
+		return subtitles.Document{}, bilibiliCaptionFailure(stderr.String())
 	}
 	if stdout.exceeded {
 		return subtitles.Document{}, subtitles.ErrFormat
@@ -61,6 +66,25 @@ type captionPayload struct {
 }
 
 var languagePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
+
+// yt-dlp negates Bilibili's API -401/-352 codes in this diagnostic.
+// These are server restrictions, unlike an HTTP 401 authentication failure.
+var bilibiliCaptionRestrictionPattern = regexp.MustCompile(`(?i)unable to download video info:\s*(?:401|352)(?:\s*[:,]|\s*$)`)
+
+// Keep only stable failure categories, never URLs, cookies or extractor logs.
+func bilibiliCaptionFailure(diagnostic string) error {
+	text := strings.ToLower(diagnostic)
+	switch {
+	case strings.Contains(text, "http error 429"), strings.Contains(text, "too many requests"), strings.Contains(text, "http error 412"), bilibiliCaptionRestrictionPattern.MatchString(text):
+		return subtitles.ErrRestricted
+	case strings.Contains(text, "http error 401"), strings.Contains(text, "login required"), strings.Contains(text, "authentication required"), strings.Contains(text, "subtitles are only available when logged in"):
+		return subtitles.ErrLogin
+	case strings.Contains(text, "http error 403"):
+		return subtitles.ErrRestricted
+	default:
+		return subtitles.ErrUnavailable
+	}
+}
 
 func parseSubtitles(raw []byte, warnings, id string) (subtitles.Document, error) {
 	var metadata struct {
@@ -86,9 +110,10 @@ func parseSubtitles(raw []byte, warnings, id string) (subtitles.Document, error)
 			}
 			var srt string
 			for _, version := range versions {
-				if version.Ext == "srt" && version.Data != "" {
+				// Match yt-dlp's last matching subtitle format, not the first
+				// body returned for a language. An invalid selected body fails.
+				if version.Ext == "srt" {
 					srt = version.Data
-					break
 				}
 			}
 			// A returned caption track that cannot be read is not evidence of no captions.
@@ -107,16 +132,20 @@ func parseSubtitles(raw []byte, warnings, id string) (subtitles.Document, error)
 		}
 	}
 	// yt-dlp's extractor reports need_login_subtitle as a warning instead of a fatal error.
-	// Any other warning is treated as an incomplete retrieval, even if partial tracks exist.
+	// Video format availability is independent of an already-validated inline
+	// caption body. Unknown or subtitle-related warnings remain failures.
 	loginRequired := false
 	for _, line := range strings.Split(warnings, "\n") {
 		if !strings.Contains(line, "WARNING:") {
 			continue
 		}
+		warning := strings.TrimSpace(strings.TrimPrefix(line, "WARNING:"))
 		if strings.Contains(line, "Subtitles are only available when logged in") {
 			loginRequired = true
+		} else if len(doc.Tracks) > 0 && (warning == "No video formats found!" || warning == "Requested format is not available") {
+			continue
 		} else {
-			return subtitles.Document{}, subtitles.ErrUnavailable
+			return subtitles.Document{}, bilibiliCaptionFailure(line)
 		}
 	}
 	sort.Slice(doc.Tracks, func(i, j int) bool {
@@ -135,27 +164,7 @@ func parseSubtitles(raw []byte, warnings, id string) (subtitles.Document, error)
 }
 
 func subtitlePriority(track subtitles.Track) int {
-	rawLanguage := strings.ReplaceAll(strings.ToLower(track.Language), "_", "-")
-	lang := strings.TrimPrefix(rawLanguage, "ai-")
-	if isSimplifiedChineseLanguage(lang) {
-		if track.Automatic {
-			return 1
-		}
-		return 0
-	}
-	if strings.HasPrefix(rawLanguage, "ai-") && (lang == "zh" || lang == "cmn" || lang == "zho" || lang == "chi") && track.Automatic {
-		return 1
-	}
-	if strings.HasPrefix(lang, "zh-") || lang == "zh" {
-		return 2
-	}
-	if lang == "en" || strings.HasPrefix(lang, "en-") {
-		if track.Automatic {
-			return 4
-		}
-		return 3
-	}
-	return 5
+	return subtitles.BilibiliTrackPriority(track.Language, track.Automatic || strings.EqualFold(track.Source, "ai"))
 }
 
 func languageLabel(language string) string {
